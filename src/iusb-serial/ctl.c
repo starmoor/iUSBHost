@@ -111,10 +111,12 @@ void iuh_ctl_handle_line(iuh_session_t *sess, const char *line, char *resp, size
             }
         }
 
+        size_t nclients = sess->hub ? iuh_hub_count(sess->hub) : (sess->out_fd >= 0 ? 1 : 0);
+
         snprintf(resp, resp_cap,
                  "{\"ok\":true,\"connected\":%s,\"vid\":\"%04x\",\"pid\":\"%04x\","
                  "\"driver\":\"%s\",\"iface\":%d,\"port_path\":\"%s\",\"baud\":%u,\"format\":\"%s\","
-                 "\"dtr\":%s,\"rts\":%s,\"modem\":%s,"
+                 "\"dtr\":%s,\"rts\":%s,\"rs485\":%s,\"clients\":%zu,\"modem\":%s,"
                  "\"rx_bytes\":%llu,\"tx_bytes\":%llu,"
                  "\"rx_err\":{\"overrun\":%llu,\"parity\":%llu,\"framing\":%llu,\"break\":%llu},"
                  "\"product\":\"%s\",\"serial\":\"%s\"}\n",
@@ -126,7 +128,10 @@ void iuh_ctl_handle_line(iuh_session_t *sess, const char *line, char *resp, size
                  path_esc,
                  sess->desired_cfg.baud,
                  fmt,
-                 dtr_s, rts_s, modem_s,
+                 dtr_s, rts_s,
+                 sess->desired_rs485.enabled ? "true" : "false",
+                 nclients,
+                 modem_s,
                  (unsigned long long)sess->ser.rx_bytes,
                  (unsigned long long)sess->ser.tx_bytes,
                  (unsigned long long)sess->ser.rx_err.overrun,
@@ -202,6 +207,33 @@ void iuh_ctl_handle_line(iuh_session_t *sess, const char *line, char *resp, size
             if (rc == 0) snprintf(resp, resp_cap, "{\"ok\":true,\"preset\":\"%s\",\"ms\":%ld}\n", preset_str, ms);
             else snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"%s\"}\n",
                           sess->usb ? sess->usb->strerror(rc) : "io error");
+        }
+    } else if (strcmp(cmd, "set_rs485") == 0) {
+        long en = sess->desired_rs485.enabled ? 1 : 0;
+        long rts_tx = sess->desired_rs485.rts_on_tx ? 1 : 0;
+        long before_us = (long)sess->desired_rs485.delay_before_us;
+        long after_us = (long)sess->desired_rs485.delay_after_us;
+        json_get_int(line, "enabled", &en);
+        json_get_int(line, "rts_on_tx", &rts_tx);
+        json_get_int(line, "before_us", &before_us);
+        json_get_int(line, "after_us", &after_us);
+        if (before_us < 0) before_us = 0;
+        if (after_us < 0) after_us = 0;
+        sess->desired_rs485.enabled = (en != 0);
+        sess->desired_rs485.rts_on_tx = (rts_tx != 0);
+        sess->desired_rs485.delay_before_us = (unsigned)before_us;
+        sess->desired_rs485.delay_after_us = (unsigned)after_us;
+        int rc = sess->connected ? iuh_ser_set_rs485(&sess->ser, &sess->desired_rs485) : 0;
+        if (rc == 0) {
+            snprintf(resp, resp_cap,
+                     "{\"ok\":true,\"enabled\":%s,\"rts_on_tx\":%d,\"before_us\":%u,\"after_us\":%u}\n",
+                     sess->desired_rs485.enabled ? "true" : "false",
+                     sess->desired_rs485.rts_on_tx ? 1 : 0,
+                     sess->desired_rs485.delay_before_us,
+                     sess->desired_rs485.delay_after_us);
+        } else {
+            snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"%s\"}\n",
+                     sess->usb ? sess->usb->strerror(rc) : "io error");
         }
     } else if (strcmp(cmd, "purge") == 0) {
         long rx = 1, tx = 1;

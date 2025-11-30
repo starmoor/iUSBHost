@@ -693,6 +693,23 @@ int iuh_ser_set_dtr_rts(iuh_serial_t *ser, bool dtr, bool rts) {
     return (rc >= 0) ? 0 : rc;
 }
 
+bool iuh_ser_is_disconnect_err(int rc) {
+    return rc == IUH_LIBUSB_ERROR_NO_DEVICE ||
+           rc == IUH_LIBUSB_ERROR_IO ||
+           rc == IUH_LIBUSB_ERROR_PIPE ||
+           rc == IUH_LIBUSB_ERROR_NOT_FOUND;
+}
+
+int iuh_ser_set_rs485(iuh_serial_t *ser, const iuh_rs485_cfg_t *cfg) {
+    if (!ser || !cfg) return IUH_LIBUSB_ERROR_INVALID_PARAM;
+    ser->rs485 = *cfg;
+    if (ser->rs485.enabled && ser->handle) {
+        /* Place transceiver in RX mode (!rts_on_tx) immediately */
+        return iuh_ser_set_dtr_rts(ser, ser->dtr, !ser->rs485.rts_on_tx);
+    }
+    return 0;
+}
+
 int iuh_ser_get_modem_status(iuh_serial_t *ser, iuh_modem_status_t *out) {
     if (!ser || !ser->handle || !out) return IUH_LIBUSB_ERROR_INVALID_PARAM;
     memset(out, 0, sizeof(*out));
@@ -915,16 +932,44 @@ int iuh_ser_read(iuh_serial_t *ser, uint8_t *buf, size_t cap, unsigned timeout_m
 
 int iuh_ser_write(iuh_serial_t *ser, const uint8_t *buf, size_t len, unsigned timeout_ms) {
     if (!ser || !ser->handle || !buf) return IUH_LIBUSB_ERROR_INVALID_PARAM;
+    if (len == 0) return 0;
+
+    bool rs485 = ser->rs485.enabled;
+    if (rs485) {
+        int rrc = iuh_ser_set_dtr_rts(ser, ser->dtr, ser->rs485.rts_on_tx);
+        if (rrc < 0) return rrc;
+        if (ser->rs485.delay_before_us > 0) {
+            usleep((useconds_t)ser->rs485.delay_before_us);
+        }
+    }
+
     size_t sent = 0;
+    int last_rc = 0;
     while (sent < len) {
         int xfer = 0;
         int rc = ser->usb->bulk_transfer(ser->handle, ser->ep_out,
                                          (unsigned char *)(buf + sent),
                                          (int)(len - sent), &xfer, timeout_ms);
-        if (rc != 0 && rc != IUH_LIBUSB_ERROR_TIMEOUT) return rc;
+        if (rc != 0 && rc != IUH_LIBUSB_ERROR_TIMEOUT) {
+            last_rc = rc;
+            break;
+        }
         if (xfer <= 0) break;
         sent += (size_t)xfer;
     }
+
+    if (rs485) {
+        if (sent > 0) {
+            uint32_t baud = ser->line_cfg.baud ? ser->line_cfg.baud : 115200;
+            uint64_t wire_us = ((uint64_t)sent * 10ULL * 1000000ULL + baud - 1) / baud;
+            uint64_t total_us = wire_us + (uint64_t)ser->rs485.delay_after_us;
+            if (total_us > 5000000ULL) total_us = 5000000ULL;
+            if (total_us > 0) usleep((useconds_t)total_us);
+        }
+        iuh_ser_set_dtr_rts(ser, ser->dtr, !ser->rs485.rts_on_tx);
+    }
+
+    if (last_rc != 0) return last_rc;
     ser->tx_bytes += sent;
     return (int)sent;
 }
