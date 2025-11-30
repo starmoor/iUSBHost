@@ -21,7 +21,7 @@ IUSB_XFER   := $(BUILD)/iusb-xfer
 IUSB_WATCH  := $(BUILD)/iusb-watch
 IUSB_SERIAL := $(BUILD)/iusb-serial
 
-COMMON_HDRS := include/iuh/usbrole.h include/iuh/jbpath.h include/iuh/libusb_dyn.h
+COMMON_HDRS := include/iuh/usbrole.h include/iuh/jbpath.h include/iuh/libusb_dyn.h include/iuh/serial.h
 
 .PHONY: all clean
 
@@ -33,7 +33,10 @@ $(BUILD):
 $(BUILD)/usbrole_lib.o: src/libiuh/usbrole.c include/iuh/usbrole.h | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(LIBIUH): $(BUILD)/usbrole_lib.o
+$(BUILD)/serial_lib.o: src/libiuh/serial.c include/iuh/serial.h include/iuh/libusb_dyn.h | $(BUILD)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(LIBIUH): $(BUILD)/usbrole_lib.o $(BUILD)/serial_lib.o
 	$(AR) rcs $@ $^
 
 $(USBROLE): src/usbrole/main.c $(LIBIUH) | $(BUILD)
@@ -54,8 +57,8 @@ $(IUSB_XFER): src/iusb-xfer/main.c $(COMMON_HDRS) | $(BUILD)
 $(IUSB_WATCH): src/iusb-watch/main.c $(LIBIUH) $(COMMON_HDRS) | $(BUILD)
 	$(CC) $(CFLAGS) $< $(LIBIUH) $(LDFLAGS) -framework CoreFoundation -framework IOKit -o $@
 
-$(IUSB_SERIAL): src/iusb-serial/main.c src/iusb-serial/drivers.c src/iusb-serial/drivers.h $(COMMON_HDRS) | $(BUILD)
-	$(CC) $(CFLAGS) src/iusb-serial/main.c src/iusb-serial/drivers.c $(LDFLAGS) -lpthread -o $@
+$(IUSB_SERIAL): src/iusb-serial/main.c src/iusb-serial/ctl.c src/iusb-serial/ctl.h $(LIBIUH) $(COMMON_HDRS) | $(BUILD)
+	$(CC) $(CFLAGS) src/iusb-serial/main.c src/iusb-serial/ctl.c $(LIBIUH) $(LDFLAGS) -framework CoreFoundation -framework IOKit -lpthread -o $@
 
 clean:
 	rm -rf build dist
