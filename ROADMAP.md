@@ -60,19 +60,19 @@
 
 > 目标：把 Android 竞品（`usb-serial-for-android` / `Serial USB Terminal`）多年踩坑沉淀的高价值底层细节补进 `libiuh`，并消灭所有“已写未测”，让 `iUSBHost` 成为经过真机实板捶打的可靠 L1 底座。
 
-#### 1.1 吸收竞品高价值底层细节（待实现）
+#### 1.1 吸收竞品高价值底层细节（已实现并通过宿主机 mock 单测，待实板验收）
 
 > 综合 `usb-serial-for-android`、`tio`、`ser2net`、`pyserial`、`picocom` 的真实踩坑经验，只取轻量高回报项：
 
-- [ ] **FTDI `read()` 空状态包超时修复**（`usb-serial-for-android`）：FTDI 每 2ms 发一次 2 字节纯状态包，剥离后负载为 0；`iuh_ser_read` 需按剩余 `timeout_ms` 循环等待直到收到有效字节或真正超时，避免空闲时高频空转与 `probe` 提前返回
-- [ ] **FTDI `bcdDevice` 区分高速芯片**（`usb-serial-for-android` / Linux）：以 `bcdDevice >= 0x0700` 判断是否启用 12MHz 时钟，避免老款 `FT2232D`（同为 PID `0x6010`）被误开高速模式导致乱码
-- [ ] **FTDI 硬件链路错误统计**：解析每次 bulk IN 的 2 字节头中的 `Overrun / Parity / Framing / Break` 标志位，累计到 `iuh_serial_t` 并经 `--ctl status` 暴露，辅助 L2/Agent 判断波特率失配或丢包
-- [ ] **CDC-ACM 单接口回退**（`usb-serial-for-android`）：兼容将控制与数据端点放在同一个 interface、无独立 `0x0a` 数据接口的定制 MCU 固件
-- [ ] **自定义 VID/PID 映射表（`ProbeTable`）**（`usb-serial-for-android`）：在 `libiuh` 提供轻量自定义 `VID:PID -> driver` 注册能力，让 `iusb-serial list`、`iusb-watch --json` 与上层 L2 自动识别刷了私有 VID/PID 的工业适配器与定制板
-- [ ] **输入控制线读取（`CTS / DSR / DCD / RI`）**（`usb-serial-for-android`）：为 FTDI / CP210x / CH34x 提供轻量调制解调器状态查询并暴露到 `--ctl status`，便于排查路由器 Console / 工业串口接线与对端上电状态
-- [ ] **无扰接入（`--dtr keep` / `--rts keep`）**（`tio` / `pyserial`）：打开运行中设备的串口时不主动拨动 DTR/RTS，避免把现场正在运行的 ESP32 / Arduino / 工业板卡意外复位
-- [ ] **稳定设备定位（`--serial <SN>` / USB 端口拓扑）**（`tio`）：支持按序列号或物理端口路径选定设备，解决多块同款串口板接入或 Hub 重枚举后 `BUS/ADDR` 漂移问题
-- [ ] **可配置复位脉宽**（`tio`）：允许 `iuh_ser_pulse_reset` 与 `--ctl reset` 自定义脉冲时长，适配不同板卡复位电路电容差异
+- [x] **FTDI `read()` 空状态包超时修复**（`usb-serial-for-android`）：FTDI 每 2ms 发一次 2 字节纯状态包，剥离后负载为 0；`iuh_ser_read` 按剩余 `timeout_ms` 循环等待直到收到有效字节或真正超时，避免空闲时高频空转与 `probe` 提前返回（宿主机 mock 单测通过，未实板）
+- [x] **FTDI `bcdDevice` 区分高速芯片**（`usb-serial-for-android` / Linux）：以 `bcdDevice >= 0x0700` 判断是否启用 12MHz 时钟，避免老款 `FT2232D`（同为 PID `0x6010`）被误开高速模式导致乱码（宿主机 mock 单测通过，未实板）
+- [x] **FTDI 硬件链路错误统计**：解析每次 bulk IN 的 2 字节头中的 `Overrun / Parity / Framing / Break` 标志位，累计到 `iuh_serial_t.rx_err` 并经 `--ctl status` 暴露，辅助 L2/Agent 判断波特率失配或丢包（宿主机 mock 单测通过，未实板）
+- [x] **CDC-ACM 单接口回退**（`usb-serial-for-android`）：兼容将控制与数据端点放在同一个 interface、无独立 `0x0a` 数据接口的定制 MCU 固件（宿主机 mock 单测通过，未实板）
+- [x] **自定义 VID/PID 映射表（`ProbeTable`）**（`usb-serial-for-android`）：在 `libiuh` 提供 `iuh_ser_register_vidpid` 与 `IUH_SERIAL_VIDPIDS` 环境变量，并在 `iusb-serial` / `iusb-watch` 暴露 `--map VID:PID=driver`（宿主机单测通过，未实板）
+- [x] **输入控制线读取（`CTS / DSR / DCD / RI`）**（`usb-serial-for-android`）：为 FTDI / CP210x / CH34x 实现 `iuh_ser_get_modem_status` 并经 `--ctl status` 输出 `modem` 字段（宿主机 mock 单测通过，未实板）
+- [x] **无扰接入（`--dtr keep` / `--rts keep`）**（`tio` / `pyserial`）：打开运行中设备的串口时不主动拨动 DTR/RTS，避免把现场正在运行的 ESP32 / Arduino / 工业板卡意外复位（宿主机单测通过，未实板）
+- [x] **稳定设备定位（`--serial <SN>` / `--port <bus-p1.p2>`）**（`tio`）：支持按序列号或物理 USB 端口拓扑选定设备，并在 `iusb-serial list` / `iusb-watch --json` / `--ctl status` 输出 `port_path`（宿主机 mock 单测通过，未实板）
+- [x] **可配置复位脉宽**（`tio`）：新增 `iuh_ser_pulse_reset_ms`、`--pulse-ms <ms>` 与 `--ctl reset` 的可选 `ms` 参数（宿主机单测通过，未实板）
 
 #### 1.2 真机实板过线测试与修坑
 

@@ -90,25 +90,49 @@ void iuh_ctl_handle_line(iuh_session_t *sess, const char *line, char *resp, size
     if (strcmp(cmd, "status") == 0) {
         char fmt[4];
         iuh_ser_format_str(&sess->desired_cfg, fmt);
-        char prod_esc[256], ser_esc[256];
+        char prod_esc[256], ser_esc[256], path_esc[64];
         iuh_json_escape(sess->ser.product, prod_esc, sizeof(prod_esc));
         iuh_json_escape(sess->ser.serial, ser_esc, sizeof(ser_esc));
+        iuh_json_escape(sess->ser.port_path, path_esc, sizeof(path_esc));
+
+        char dtr_s[8], rts_s[8];
+        if (sess->desired_dtr < 0) snprintf(dtr_s, sizeof(dtr_s), "null");
+        else snprintf(dtr_s, sizeof(dtr_s), "%d", sess->desired_dtr ? 1 : 0);
+        if (sess->desired_rts < 0) snprintf(rts_s, sizeof(rts_s), "null");
+        else snprintf(rts_s, sizeof(rts_s), "%d", sess->desired_rts ? 1 : 0);
+
+        char modem_s[96] = "null";
+        if (sess->connected) {
+            iuh_modem_status_t ms;
+            if (iuh_ser_get_modem_status(&sess->ser, &ms) == 0) {
+                snprintf(modem_s, sizeof(modem_s),
+                         "{\"cts\":%d,\"dsr\":%d,\"dcd\":%d,\"ri\":%d}",
+                         ms.cts ? 1 : 0, ms.dsr ? 1 : 0, ms.dcd ? 1 : 0, ms.ri ? 1 : 0);
+            }
+        }
+
         snprintf(resp, resp_cap,
                  "{\"ok\":true,\"connected\":%s,\"vid\":\"%04x\",\"pid\":\"%04x\","
-                 "\"driver\":\"%s\",\"iface\":%d,\"baud\":%u,\"format\":\"%s\","
-                 "\"dtr\":%d,\"rts\":%d,\"rx_bytes\":%llu,\"tx_bytes\":%llu,"
+                 "\"driver\":\"%s\",\"iface\":%d,\"port_path\":\"%s\",\"baud\":%u,\"format\":\"%s\","
+                 "\"dtr\":%s,\"rts\":%s,\"modem\":%s,"
+                 "\"rx_bytes\":%llu,\"tx_bytes\":%llu,"
+                 "\"rx_err\":{\"overrun\":%llu,\"parity\":%llu,\"framing\":%llu,\"break\":%llu},"
                  "\"product\":\"%s\",\"serial\":\"%s\"}\n",
                  sess->connected ? "true" : "false",
                  sess->connected ? sess->ser.vid : sess->match_vid,
                  sess->connected ? sess->ser.pid : sess->match_pid,
                  iuh_ser_drv_name(sess->ser.driver),
                  sess->ser.data_iface,
+                 path_esc,
                  sess->desired_cfg.baud,
                  fmt,
-                 sess->desired_dtr ? 1 : 0,
-                 sess->desired_rts ? 1 : 0,
+                 dtr_s, rts_s, modem_s,
                  (unsigned long long)sess->ser.rx_bytes,
                  (unsigned long long)sess->ser.tx_bytes,
+                 (unsigned long long)sess->ser.rx_err.overrun,
+                 (unsigned long long)sess->ser.rx_err.parity,
+                 (unsigned long long)sess->ser.rx_err.framing,
+                 (unsigned long long)sess->ser.rx_err.brk,
                  prod_esc, ser_esc);
     } else if (strcmp(cmd, "set_line") == 0) {
         iuh_line_cfg_t cfg = sess->desired_cfg;
@@ -136,16 +160,16 @@ void iuh_ctl_handle_line(iuh_session_t *sess, const char *line, char *resp, size
                      sess->usb ? sess->usb->strerror(rc) : "io error");
         }
     } else if (strcmp(cmd, "set_dtr_rts") == 0) {
-        long d = sess->desired_dtr ? 1 : 0;
-        long r = sess->desired_rts ? 1 : 0;
+        long d = (sess->desired_dtr >= 0) ? (sess->desired_dtr ? 1 : 0) : (sess->ser.dtr ? 1 : 0);
+        long r = (sess->desired_rts >= 0) ? (sess->desired_rts ? 1 : 0) : (sess->ser.rts ? 1 : 0);
         json_get_int(line, "dtr", &d);
         json_get_int(line, "rts", &r);
-        sess->desired_dtr = (d != 0);
-        sess->desired_rts = (r != 0);
-        int rc = sess->connected ? iuh_ser_set_dtr_rts(&sess->ser, sess->desired_dtr, sess->desired_rts) : 0;
+        sess->desired_dtr = (d != 0) ? 1 : 0;
+        sess->desired_rts = (r != 0) ? 1 : 0;
+        int rc = sess->connected ? iuh_ser_set_dtr_rts(&sess->ser, sess->desired_dtr != 0, sess->desired_rts != 0) : 0;
         if (rc == 0) {
             snprintf(resp, resp_cap, "{\"ok\":true,\"dtr\":%d,\"rts\":%d}\n",
-                     sess->desired_dtr ? 1 : 0, sess->desired_rts ? 1 : 0);
+                     sess->desired_dtr, sess->desired_rts);
         } else {
             snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"%s\"}\n",
                      sess->usb ? sess->usb->strerror(rc) : "io error");
@@ -165,14 +189,17 @@ void iuh_ctl_handle_line(iuh_session_t *sess, const char *line, char *resp, size
     } else if (strcmp(cmd, "reset") == 0) {
         char preset_str[32] = "esp32";
         json_get_str(line, "preset", preset_str, sizeof(preset_str));
+        long ms = sess->reset_pulse_ms ? (long)sess->reset_pulse_ms : 100;
+        json_get_int(line, "ms", &ms);
+        if (ms <= 0 || ms > 5000) ms = 100;
         iuh_reset_preset_t preset = iuh_ser_parse_reset_preset(preset_str);
         if (preset == IUH_RESET_NONE) {
             snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"unknown preset\"}\n");
         } else if (!sess->connected) {
             snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"disconnected\"}\n");
         } else {
-            int rc = iuh_ser_pulse_reset(&sess->ser, preset);
-            if (rc == 0) snprintf(resp, resp_cap, "{\"ok\":true,\"preset\":\"%s\"}\n", preset_str);
+            int rc = iuh_ser_pulse_reset_ms(&sess->ser, preset, (unsigned)ms);
+            if (rc == 0) snprintf(resp, resp_cap, "{\"ok\":true,\"preset\":\"%s\",\"ms\":%ld}\n", preset_str, ms);
             else snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"%s\"}\n",
                           sess->usb ? sess->usb->strerror(rc) : "io error");
         }

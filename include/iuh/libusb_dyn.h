@@ -114,6 +114,7 @@ typedef struct {
     uint8_t (*get_bus_number)(libusb_device *);
     uint8_t (*get_device_address)(libusb_device *);
     uint8_t (*get_port_number)(libusb_device *);
+    int     (*get_port_numbers)(libusb_device *, uint8_t *, int);
     int     (*get_device_speed)(libusb_device *);
     int     (*get_device_descriptor)(libusb_device *, struct libusb_device_descriptor *);
     int     (*get_active_config_descriptor)(libusb_device *, struct libusb_config_descriptor **);
@@ -200,6 +201,7 @@ static inline bool iuh_libusb_load(iuh_libusb_t *api, char *err_buf, size_t err_
     IUH_LOAD_REQ(strerror);
 
     IUH_LOAD_OPT(get_port_number);
+    IUH_LOAD_OPT(get_port_numbers);
     IUH_LOAD_OPT(get_device_speed);
     IUH_LOAD_OPT(set_auto_detach_kernel_driver);
     IUH_LOAD_OPT(kernel_driver_active);
@@ -315,6 +317,37 @@ static inline bool iuh_usb_match_target(const iuh_libusb_t *api, libusb_device *
                api->get_device_address(dev) == t->addr;
     }
     return desc->idVendor == t->vid && desc->idProduct == t->pid;
+}
+
+static inline bool iuh_usb_format_port_path(const iuh_libusb_t *api, libusb_device *dev,
+                                            char *out, size_t cap) {
+    if (!out || cap == 0) return false;
+    out[0] = '\0';
+    if (!api || !dev) return false;
+
+    uint8_t bus = api->get_bus_number(dev);
+    uint8_t ports[8];
+    int n = 0;
+    if (api->get_port_numbers) {
+        n = api->get_port_numbers(dev, ports, (int)sizeof(ports));
+    }
+    if (n <= 0 && api->get_port_number) {
+        uint8_t p = api->get_port_number(dev);
+        if (p > 0) {
+            ports[0] = p;
+            n = 1;
+        }
+    }
+    if (n <= 0) return false;
+
+    int w = snprintf(out, cap, "%u-", bus);
+    if (w < 0 || (size_t)w >= cap) return false;
+    for (int i = 0; i < n; i++) {
+        int r = snprintf(out + w, cap - (size_t)w, "%s%u", i > 0 ? "." : "", ports[i]);
+        if (r < 0 || (size_t)(w + r) >= cap) break;
+        w += r;
+    }
+    return true;
 }
 
 static inline void iuh_hexdump(FILE *fp, const uint8_t *buf, size_t len) {

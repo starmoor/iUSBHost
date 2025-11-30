@@ -41,10 +41,14 @@ static void print_usage(FILE *fp) {
         "  -b, --baud <rate>     Baud rate (default: 115200)\n"
         "  -f, --format <fmt>    Line format: 8N1, 8E1, 8O1, 7E1, 8N2 (default: 8N1)\n"
         "  --driver <name>       Force driver: auto|cdc|ftdi|cp210x|ch34x|pl2303\n"
+        "  --map <VID:PID=drv>   Register custom VID:PID -> driver (repeatable)\n"
         "  --iface <N>           Select USB interface or port index (for multi-port chips)\n"
-        "  --dtr <0|1>           Initial DTR state (default: 1)\n"
-        "  --rts <0|1>           Initial RTS state (default: 1)\n"
+        "  --serial <SN>         Select device by USB serial number\n"
+        "  --port <bus-p1.p2>    Select device by physical USB port topology path\n"
+        "  --dtr <0|1|keep>      Initial DTR state (default: 1; 'keep' leaves untouched)\n"
+        "  --rts <0|1|keep>      Initial RTS state (default: 1; 'keep' leaves untouched)\n"
         "  --reset <preset>      Pulse board reset on connect: dtr|rts|esp32|esp32-boot|arduino\n"
+        "  --pulse-ms <ms>       Reset pulse duration in ms (default: 100)\n"
         "  --auto-host           Auto-swap USB-C to Host (Sink) if currently Device\n"
         "  --reconnect           Keep PTY/TCP/terminal alive and auto-reconnect on USB reset\n"
         "  --ctl <sock>          Unix socket for live JSON control (set_line/dtr/rts/break/reset/status)\n"
@@ -114,14 +118,15 @@ static int cmd_list(const iuh_libusb_t *usb, libusb_context *ctx, bool json_mode
         for (size_t p = 0; p < nports; p++) {
             const iuh_ser_port_info_t *pi = &ports[p];
             if (json_mode) {
-                char prod_esc[256], ser_esc[256];
+                char prod_esc[256], ser_esc[256], path_esc[64];
                 iuh_json_escape((const char *)prod, prod_esc, sizeof(prod_esc));
                 iuh_json_escape((const char *)ser, ser_esc, sizeof(ser_esc));
-                printf("%s  {\"bus\":%u,\"addr\":%u,\"vid\":\"%04x\",\"pid\":\"%04x\","
+                iuh_json_escape(pi->port_path, path_esc, sizeof(path_esc));
+                printf("%s  {\"bus\":%u,\"addr\":%u,\"port_path\":\"%s\",\"vid\":\"%04x\",\"pid\":\"%04x\","
                        "\"driver\":\"%s\",\"port\":%u,\"ctrl_iface\":%d,\"data_iface\":%d,"
                        "\"ep_in\":\"0x%02x\",\"ep_out\":\"0x%02x\",\"product\":\"%s\",\"serial\":\"%s\"}",
                        found > 0 ? ",\n" : "",
-                       pi->bus, pi->addr, pi->vid, pi->pid,
+                       pi->bus, pi->addr, path_esc, pi->vid, pi->pid,
                        iuh_ser_drv_name(pi->driver), pi->port_index,
                        pi->ctrl_iface, pi->data_iface, pi->ep_in, pi->ep_out,
                        prod_esc, ser_esc);
@@ -130,6 +135,7 @@ static int cmd_list(const iuh_libusb_t *usb, libusb_context *ctx, bool json_mode
                        pi->bus, pi->addr, pi->vid, pi->pid,
                        iuh_ser_drv_name(pi->driver), pi->port_index,
                        pi->ctrl_iface, pi->data_iface, pi->ep_in, pi->ep_out);
+                if (pi->port_path[0]) printf("  path=%s", pi->port_path);
                 if (prod[0]) printf("  %s", prod);
                 if (ser[0])  printf("  [SN:%s]", ser);
                 printf("\n");
@@ -156,14 +162,25 @@ static bool session_try_open(iuh_session_t *sess, bool is_reconnect) {
 
     uint64_t prev_rx = sess->ser.rx_bytes;
     uint64_t prev_tx = sess->ser.tx_bytes;
+    iuh_ser_rx_err_t prev_err = sess->ser.rx_err;
     bool opened = false;
 
-    /* Pass 0 (on reconnect with serial): match exact serial number. Pass 1: VID:PID / target / first. */
-    int start_pass = (is_reconnect && sess->match_serial[0]) ? 0 : 1;
-    for (int pass = start_pass; pass <= 1 && !opened; pass++) {
+    bool strict_sn = (sess->req_serial[0] != '\0');
+    /* Pass 0: exact serial match (strict if --serial given, or preferred on reconnect). Pass 1: fallback. */
+    int start_pass = (strict_sn || (is_reconnect && sess->match_serial[0])) ? 0 : 1;
+    int end_pass   = strict_sn ? 0 : 1;
+    for (int pass = start_pass; pass <= end_pass && !opened; pass++) {
         for (ssize_t i = 0; i < cnt; i++) {
             struct libusb_device_descriptor desc;
             if (sess->usb->get_device_descriptor(list[i], &desc) != 0) continue;
+
+            if (sess->req_port_path[0]) {
+                char ppath[32] = {0};
+                if (!iuh_usb_format_port_path(sess->usb, list[i], ppath, sizeof(ppath)) ||
+                    strcmp(ppath, sess->req_port_path) != 0) {
+                    continue;
+                }
+            }
 
             if (is_reconnect && sess->match_vid != 0) {
                 if (desc.idVendor != sess->match_vid || desc.idProduct != sess->match_pid) continue;
@@ -179,13 +196,15 @@ static bool session_try_open(iuh_session_t *sess, bool is_reconnect) {
                                         sess->forced_drv, sess->target_iface);
             if (rc != 0) continue;
 
-            if (pass == 0 && strcmp(tmp.serial, sess->match_serial) != 0) {
+            const char *want_sn = strict_sn ? sess->req_serial : sess->match_serial;
+            if (pass == 0 && want_sn[0] && strcmp(tmp.serial, want_sn) != 0) {
                 iuh_ser_close(&tmp);
                 continue;
             }
 
             tmp.rx_bytes = prev_rx;
             tmp.tx_bytes = prev_tx;
+            tmp.rx_err = prev_err;
             sess->ser = tmp;
             sess->match_vid = tmp.vid;
             sess->match_pid = tmp.pid;
@@ -193,7 +212,11 @@ static bool session_try_open(iuh_session_t *sess, bool is_reconnect) {
                 snprintf(sess->match_serial, sizeof(sess->match_serial), "%s", tmp.serial);
             }
             iuh_ser_set_line(&sess->ser, &sess->desired_cfg);
-            iuh_ser_set_dtr_rts(&sess->ser, sess->desired_dtr, sess->desired_rts);
+            if (sess->desired_dtr >= 0 || sess->desired_rts >= 0) {
+                bool eff_dtr = (sess->desired_dtr >= 0) ? (sess->desired_dtr != 0) : sess->ser.dtr;
+                bool eff_rts = (sess->desired_rts >= 0) ? (sess->desired_rts != 0) : sess->ser.rts;
+                iuh_ser_set_dtr_rts(&sess->ser, eff_dtr, eff_rts);
+            }
             sess->connected = true;
             opened = true;
             break;
@@ -478,21 +501,28 @@ static int run_terminal(iuh_session_t *sess, bool *hex_mode, bool local_echo) {
                 fprintf(stderr, "\r\n[iUSBHost: BREAK sent]\r\n");
             } else if (ch == 'd' || ch == 'D') {
                 pthread_mutex_lock(&sess->ser_lock);
-                sess->desired_dtr = !sess->desired_dtr;
-                if (sess->connected) iuh_ser_set_dtr_rts(&sess->ser, sess->desired_dtr, sess->desired_rts);
+                int cur_d = (sess->desired_dtr >= 0) ? sess->desired_dtr : (sess->ser.dtr ? 1 : 0);
+                int cur_r = (sess->desired_rts >= 0) ? sess->desired_rts : (sess->ser.rts ? 1 : 0);
+                sess->desired_dtr = cur_d ? 0 : 1;
+                sess->desired_rts = cur_r;
+                if (sess->connected) iuh_ser_set_dtr_rts(&sess->ser, sess->desired_dtr != 0, sess->desired_rts != 0);
                 pthread_mutex_unlock(&sess->ser_lock);
                 fprintf(stderr, "\r\n[iUSBHost: DTR=%d RTS=%d]\r\n", sess->desired_dtr, sess->desired_rts);
             } else if (ch == 'r' || ch == 'R') {
                 pthread_mutex_lock(&sess->ser_lock);
-                sess->desired_rts = !sess->desired_rts;
-                if (sess->connected) iuh_ser_set_dtr_rts(&sess->ser, sess->desired_dtr, sess->desired_rts);
+                int cur_d = (sess->desired_dtr >= 0) ? sess->desired_dtr : (sess->ser.dtr ? 1 : 0);
+                int cur_r = (sess->desired_rts >= 0) ? sess->desired_rts : (sess->ser.rts ? 1 : 0);
+                sess->desired_dtr = cur_d;
+                sess->desired_rts = cur_r ? 0 : 1;
+                if (sess->connected) iuh_ser_set_dtr_rts(&sess->ser, sess->desired_dtr != 0, sess->desired_rts != 0);
                 pthread_mutex_unlock(&sess->ser_lock);
                 fprintf(stderr, "\r\n[iUSBHost: DTR=%d RTS=%d]\r\n", sess->desired_dtr, sess->desired_rts);
             } else if (ch == 'e' || ch == 'E') {
                 pthread_mutex_lock(&sess->ser_lock);
-                if (sess->connected) iuh_ser_pulse_reset(&sess->ser, IUH_RESET_ESP32);
+                if (sess->connected) iuh_ser_pulse_reset_ms(&sess->ser, IUH_RESET_ESP32, sess->reset_pulse_ms);
                 pthread_mutex_unlock(&sess->ser_lock);
-                fprintf(stderr, "\r\n[iUSBHost: ESP32 reset pulsed]\r\n");
+                fprintf(stderr, "\r\n[iUSBHost: ESP32 reset pulsed (%ums)]\r\n",
+                        sess->reset_pulse_ms ? sess->reset_pulse_ms : 100);
             } else if (ch == 0x1d) {
                 session_write(sess, &ch, 1);
             }
@@ -706,9 +736,12 @@ int main(int argc, char **argv) {
     bool local_echo = false;
     bool auto_host = false;
     bool reconnect = false;
-    bool dtr = true, rts = true;
+    int dtr = 1, rts = 1; /* -1 = keep */
     int target_iface = -1;
+    unsigned reset_pulse_ms = 100;
     iuh_reset_preset_t reset_preset = IUH_RESET_NONE;
+    const char *req_serial = NULL;
+    const char *req_port_path = NULL;
     const char *pty_link = NULL;
     const char *tcp_bind = NULL;
     const char *ctl_sock = NULL;
@@ -731,18 +764,38 @@ int main(int argc, char **argv) {
             }
         } else if (strcmp(argv[i], "--driver") == 0 && i + 1 < argc) {
             forced_drv = iuh_ser_parse_drv(argv[++i]);
+        } else if (strcmp(argv[i], "--map") == 0 && i + 1 < argc) {
+            uint16_t mv = 0, mp = 0;
+            iuh_ser_drv_t md = IUH_SER_DRV_NONE;
+            const char *rule = argv[++i];
+            if (!iuh_ser_parse_vidpid_rule(rule, &mv, &mp, &md)) {
+                fprintf(stderr, "iusb-serial: invalid --map '%s' (expected VID:PID=driver)\n", rule);
+                return 2;
+            }
+            iuh_ser_register_vidpid(mv, mp, md);
         } else if (strcmp(argv[i], "--iface") == 0 && i + 1 < argc) {
             target_iface = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--serial") == 0 && i + 1 < argc) {
+            req_serial = argv[++i];
+        } else if ((strcmp(argv[i], "--port") == 0 || strcmp(argv[i], "--path") == 0) && i + 1 < argc) {
+            req_port_path = argv[++i];
         } else if (strcmp(argv[i], "--dtr") == 0 && i + 1 < argc) {
-            dtr = atoi(argv[++i]) != 0;
+            const char *v = argv[++i];
+            if (strcmp(v, "keep") == 0) dtr = -1;
+            else dtr = (atoi(v) != 0) ? 1 : 0;
         } else if (strcmp(argv[i], "--rts") == 0 && i + 1 < argc) {
-            rts = atoi(argv[++i]) != 0;
+            const char *v = argv[++i];
+            if (strcmp(v, "keep") == 0) rts = -1;
+            else rts = (atoi(v) != 0) ? 1 : 0;
         } else if (strcmp(argv[i], "--reset") == 0 && i + 1 < argc) {
             reset_preset = iuh_ser_parse_reset_preset(argv[++i]);
             if (reset_preset == IUH_RESET_NONE) {
                 fprintf(stderr, "iusb-serial: unknown reset preset '%s'\n", argv[i]);
                 return 2;
             }
+        } else if (strcmp(argv[i], "--pulse-ms") == 0 && i + 1 < argc) {
+            reset_pulse_ms = (unsigned)strtoul(argv[++i], NULL, 10);
+            if (reset_pulse_ms == 0 || reset_pulse_ms > 5000) reset_pulse_ms = 100;
         } else if (strcmp(argv[i], "--auto-host") == 0) {
             auto_host = true;
         } else if (strcmp(argv[i], "--reconnect") == 0) {
@@ -825,6 +878,13 @@ int main(int argc, char **argv) {
     sess.desired_cfg = line_cfg;
     sess.desired_dtr = dtr;
     sess.desired_rts = rts;
+    sess.reset_pulse_ms = reset_pulse_ms;
+    if (req_serial) {
+        snprintf(sess.req_serial, sizeof(sess.req_serial), "%s", req_serial);
+    }
+    if (req_port_path) {
+        snprintf(sess.req_port_path, sizeof(sess.req_port_path), "%s", req_port_path);
+    }
     sess.out_fd = -1;
     sess.stop_flag = &g_stop;
     pthread_mutex_init(&sess.ser_lock, NULL);
@@ -861,13 +921,17 @@ int main(int argc, char **argv) {
         fprintf(stderr, "iusb-serial: no device yet; waiting for USB-Serial device (--reconnect)...\n");
     } else {
         if (reset_preset != IUH_RESET_NONE) {
-            iuh_ser_pulse_reset(&sess.ser, reset_preset);
+            iuh_ser_pulse_reset_ms(&sess.ser, reset_preset, reset_pulse_ms);
         }
         char fmt[4];
         iuh_ser_format_str(&line_cfg, fmt);
-        fprintf(stderr, "Opened %04x:%04x (%s, if=%d) at %u %s (DTR=%d RTS=%d)%s\n",
+        fprintf(stderr, "Opened %04x:%04x (%s, if=%d%s%s) at %u %s (DTR=%s RTS=%s)%s\n",
                 sess.ser.vid, sess.ser.pid, iuh_ser_drv_name(sess.ser.driver),
-                sess.ser.data_iface, line_cfg.baud, fmt, dtr, rts,
+                sess.ser.data_iface,
+                sess.ser.port_path[0] ? ", path=" : "", sess.ser.port_path,
+                line_cfg.baud, fmt,
+                dtr < 0 ? "keep" : (dtr ? "1" : "0"),
+                rts < 0 ? "keep" : (rts ? "1" : "0"),
                 reconnect ? " [reconnect]" : "");
     }
 
