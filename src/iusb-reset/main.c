@@ -18,7 +18,7 @@ static void print_usage(FILE *fp) {
         "  iusb-reset --help\n"
         "\n"
         "Examples:\n"
-        "  iusb-reset 0781:5588              Soft-reset device by VID:PID\n"
+        "  iusb-reset 1a86:7523              Soft-reset device by VID:PID\n"
         "  iusb-reset 0/3                    Soft-reset device by Bus/Address\n"
         "  iusb-reset --port --delay 800     Toggle USB-C port role to re-enumerate bus\n",
         IUH_VERSION);

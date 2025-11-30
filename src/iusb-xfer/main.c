@@ -24,11 +24,11 @@ static void print_usage(FILE *fp) {
         "  --count <N>       Number of packets to read for intr-in (default: 1)\n"
         "\n"
         "Target:\n"
-        "  VID:PID (hex, e.g. 0781:5588) or BUS/ADDR (dec, e.g. 0/3)\n"
+        "  VID:PID (hex, e.g. 1a86:7523) or BUS/ADDR (dec, e.g. 0/3)\n"
         "\n"
         "Examples:\n"
-        "  iusb-xfer ctrl 0781:5588 0x80 0x06 0x0100 0x0000 18   # Read device descriptor\n"
-        "  iusb-xfer ctrl 0f39:0611 0x81 0x06 0x2200 0x0000 64   # Read HID report desc\n",
+        "  iusb-xfer ctrl 1a86:7523 0x80 0x06 0x0100 0x0000 18   # Read device descriptor\n"
+        "  iusb-xfer ctrl 0403:6001 0x81 0x06 0x2200 0x0000 64   # Read interface descriptor\n",
         IUH_VERSION);
 }
 

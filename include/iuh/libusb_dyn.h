@@ -266,7 +266,7 @@ static inline const char *iuh_usb_iface_hint(uint8_t cls, uint8_t sub, uint8_t p
 
 /*
  * Parse a target specifier:
- *   "VID:PID" (hex, e.g. "0781:5588" or "0x0781:0x5588") -> by_bus_addr = false
+ *   "VID:PID" (hex, e.g. "1a86:7523" or "0x1a86:0x7523") -> by_bus_addr = false
  *   "bus/addr" (decimal, e.g. "0/3" or "000/003")        -> by_bus_addr = true
  */
 typedef struct {

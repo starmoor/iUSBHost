@@ -10,15 +10,15 @@
 
 ### 1. 已完成且真机实测通过
 
-> 测试环境：iPhone 15 Pro，iOS 17.2 roothide（Dopamine），直连 USB-C 及经由 USB-C PD 扩展坞连接 U 盘 / 外接 HID 键盘 / Android 手机。
+> 测试环境：iPhone 15 Pro，iOS 17.2 roothide（Dopamine），USB-C 直连及常见 USB 外设。
 
 | 模块 | 能力 | 实测状态 |
 |---|---|---|
 | `usbrole` + `libiuh.a` | USB-C PD 角色切换（`SWDF`/`SWUF`/`SWSr`/`SWSk`，Host 与 Sink 供电独立不反充，非 `root` 可用） | 真机通过 |
 | `iusb-grant` | 无损合并 entitlement + 新 inode 原子重签（绕过 iOS 17+ AMFI vnode 缓存 `SIGKILL 137`） | 真机通过 |
 | `iusb-ls` | 设备枚举、`-v`/`-vv` 完整端点描述符、`-d VID:PID` 过滤、`--json` | 真机通过 |
-| `iusb-xfer` | 原始 Control / Bulk / Interrupt 传输与 hex dump | 真机通过（已实测读取 U 盘 18B 设备描述符） |
-| `iusb-reset` | 设备软复位（`libusb_reset_device`）与 `--port` 端口角色重枚举 | 真机通过（已实测复位 HID 键盘） |
+| `iusb-xfer` | 原始 Control / Bulk / Interrupt 传输与 hex dump | 真机通过（已实测读取 18B 设备描述符） |
+| `iusb-reset` | 设备软复位（`libusb_reset_device`）与 `--port` 端口角色重枚举 | 真机通过 |
 | `iusb-watch` | 热插拔监听、PD 角色监控、`--auto-host`、`--on-attach`/`--on-detach` | 基础监控与自动切 Host 真机通过 |
 | 构建与打包 | macOS Theos SDK 交叉编译（`arm64`）、rootless & roothide `.deb` 打包、宿主机算法单测（CH34x 48MHz 分频 / FTDI 高速与多口分频 / `--ctl` JSON 处理器） | 宿主机通过 |
 
