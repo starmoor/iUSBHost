@@ -1,5 +1,5 @@
 ARCH     ?= arm64
-MIN_IOS  ?= 14.0
+MIN_IOS  ?= 12.0
 THEOS    ?= $(HOME)/theos
 SDK      ?= $(THEOS)/sdks/iPhoneOS16.5.sdk
 
