@@ -62,12 +62,17 @@
 
 #### 1.1 吸收竞品高价值底层细节（待实现）
 
-- [ ] **FTDI `read()` 空状态包超时修复**：FTDI 芯片每 2ms 发送一次 2 字节纯状态包，剥离后负载为 0；`iuh_ser_read` 需按剩余 `timeout_ms` 循环等待直到收到有效字节或真正超时，避免空闲时高频空转与 `probe` 提前返回
-- [ ] **FTDI `bcdDevice` 区分高速芯片**：以 `bcdDevice >= 0x0700` 判断是否启用 12MHz 时钟，避免老款 `FT2232D`（同为 PID `0x6010`）被误开高速模式导致乱码
+> 综合 `usb-serial-for-android`、`tio`、`ser2net`、`pyserial`、`picocom` 的真实踩坑经验，只取轻量高回报项：
+
+- [ ] **FTDI `read()` 空状态包超时修复**（`usb-serial-for-android`）：FTDI 每 2ms 发一次 2 字节纯状态包，剥离后负载为 0；`iuh_ser_read` 需按剩余 `timeout_ms` 循环等待直到收到有效字节或真正超时，避免空闲时高频空转与 `probe` 提前返回
+- [ ] **FTDI `bcdDevice` 区分高速芯片**（`usb-serial-for-android` / Linux）：以 `bcdDevice >= 0x0700` 判断是否启用 12MHz 时钟，避免老款 `FT2232D`（同为 PID `0x6010`）被误开高速模式导致乱码
 - [ ] **FTDI 硬件链路错误统计**：解析每次 bulk IN 的 2 字节头中的 `Overrun / Parity / Framing / Break` 标志位，累计到 `iuh_serial_t` 并经 `--ctl status` 暴露，辅助 L2/Agent 判断波特率失配或丢包
-- [ ] **CDC-ACM 单接口回退**：兼容将控制与数据端点放在同一个 interface、无独立 `0x0a` 数据接口的定制 MCU 固件
-- [ ] **自定义 VID/PID 映射表（`ProbeTable`）**：在 `libiuh` 提供轻量自定义 `VID:PID -> driver` 注册能力（及可选配置文件），让 `iusb-serial list`、`iusb-watch --json` 与上层 L2 自动识别刷了私有 VID/PID 的工业适配器与定制板
-- [ ] **输入控制线读取（`CTS / DSR / DCD / RI`）**：为 FTDI / CP210x / CH34x 提供轻量调制解调器状态查询并暴露到 `--ctl status`，便于排查路由器 Console / 工业串口接线与对端上电状态
+- [ ] **CDC-ACM 单接口回退**（`usb-serial-for-android`）：兼容将控制与数据端点放在同一个 interface、无独立 `0x0a` 数据接口的定制 MCU 固件
+- [ ] **自定义 VID/PID 映射表（`ProbeTable`）**（`usb-serial-for-android`）：在 `libiuh` 提供轻量自定义 `VID:PID -> driver` 注册能力，让 `iusb-serial list`、`iusb-watch --json` 与上层 L2 自动识别刷了私有 VID/PID 的工业适配器与定制板
+- [ ] **输入控制线读取（`CTS / DSR / DCD / RI`）**（`usb-serial-for-android`）：为 FTDI / CP210x / CH34x 提供轻量调制解调器状态查询并暴露到 `--ctl status`，便于排查路由器 Console / 工业串口接线与对端上电状态
+- [ ] **无扰接入（`--dtr keep` / `--rts keep`）**（`tio` / `pyserial`）：打开运行中设备的串口时不主动拨动 DTR/RTS，避免把现场正在运行的 ESP32 / Arduino / 工业板卡意外复位
+- [ ] **稳定设备定位（`--serial <SN>` / USB 端口拓扑）**（`tio`）：支持按序列号或物理端口路径选定设备，解决多块同款串口板接入或 Hub 重枚举后 `BUS/ADDR` 漂移问题
+- [ ] **可配置复位脉宽**（`tio`）：允许 `iuh_ser_pulse_reset` 与 `--ctl reset` 自定义脉冲时长，适配不同板卡复位电路电容差异
 
 #### 1.2 真机实板过线测试与修坑
 
@@ -79,9 +84,11 @@
 
 ### Milestone 2：L1 生产级稳健性与 SDK 冻结（`v0.4.0`）
 
-> 目标：在吞吐稳定性与 API 稳定度上全面超越移动端现有方案，随时供上层 L2 稳定依赖。
+> 目标：在吞吐稳定性、多端协同与 API 稳定度上全面超越移动端现有方案，随时供上层 L2 稳定依赖。
 
 - [ ] **高速日志压测与防丢包**：在 `921600` / `1500000` 波特率连续刷屏场景下实测是否丢字节；优先调优读缓冲与 RX 线程优先级，若实测仍存在芯片 FIFO 溢出，再引入异步多 URB 读队列（`libusb` 异步传输）
+- [ ] **数据面多客户端共享（`--tcp` 多连接 / `--unix` 数据 Socket）**（`ser2net` / `tio`）：允许多个本地或远程客户端同时订阅同一个串口流（例如本地终端旁观 + L2 网关接入不互相抢占）
+- [ ] **软件 RS-485 半双工方向控制（按需）**（`tio` / `pyserial`）：面向廉价无自动流控 USB-RS485 适配器，提供发前/发后 RTS 切换与微秒延时，补齐工业 PLC/Modbus 场景
 - [ ] **冻结 `libiuh.a` C ABI**：明确 `include/iuh/usbrole.h` 与 `include/iuh/serial.h` 的错误码语义（严格区分设备拔出 / 读超时 / 芯片不支持）与生命周期约定，补充最小 C/Python 调用示例
 - [ ] **沉淀实测硬件兼容矩阵**：记录实际测通的板卡、转接线与工业适配器型号（ESP32 / STM32 / RP2040 / 路由器 Console / USB-RS485）及实测最高稳定波特率
 
@@ -91,8 +98,8 @@
 
 > 不侵入 `iUSBHost` 仓库边界，以 `iUSBHost` 作为 iOS 端 L1 驱动层：
 
-- **L2 — 开源 AI-Native 远程硬件网关**：跨平台（iOS 走 `iUSBHost`，Android 走 `usb-serial-for-android`），向上暴露人类远程串口会话（吸收 Get Console 远程会话思路）+ AI-Native 原语（MCP Server、`expect`、缓冲区快照、危操拦截），并结合 iOS `usbrole` 探索 USB-PD 断电硬重启能力
-- **L3 — 移动端自主多步硬件调试 Agent**：基于 L2 自动完成「探波特率 → 复位抓启动日志 → 故障定位 → 交互式排障」
+- **L2 — 开源 AI-Native 远程硬件网关**：跨平台（iOS 走 `iUSBHost`，Android 走 `usb-serial-for-android`），向上暴露人类远程串口会话（吸收 Get Console / ser2net 思路）+ AI-Native 原语（MCP Server、`expect` 脚本引擎、缓冲区快照、危操拦截），并结合 iOS `usbrole` 探索 USB-PD 断电硬重启能力
+- **L3 — 移动端自主多步硬件调试 Agent**：基于 L2 自动完成「探波特率 → 复位抓启动日志 → 故障定位（含 `esp-idf-monitor` 风格的崩溃地址符号反解）→ 交互式排障」
 - **L4 — 硬件调试专用 Generative UI**：面向现场双手接线/排障场景，以语音输入 + 动态候选项/高危操作确认卡片替代手机端手敲命令行
 
 ---
