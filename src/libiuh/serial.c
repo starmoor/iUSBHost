@@ -2,8 +2,16 @@
 
 #include <ctype.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
+
+static uint64_t monotonic_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
 
 const char *iuh_ser_drv_name(iuh_ser_drv_t drv) {
     switch (drv) {
@@ -90,7 +98,86 @@ static bool find_bulk_eps(const struct libusb_interface_descriptor *alt,
     return false;
 }
 
-static iuh_ser_drv_t detect_by_vidpid(uint16_t vid, uint16_t pid) {
+#define IUH_MAX_CUSTOM_VIDPIDS 64
+
+typedef struct {
+    uint16_t      vid;
+    uint16_t      pid;
+    iuh_ser_drv_t drv;
+} iuh_vidpid_entry_t;
+
+static iuh_vidpid_entry_t g_custom_vidpids[IUH_MAX_CUSTOM_VIDPIDS];
+static size_t g_custom_vidpid_count = 0;
+static bool g_env_vidpids_loaded = false;
+
+bool iuh_ser_parse_vidpid_rule(const char *spec, uint16_t *vid, uint16_t *pid,
+                               iuh_ser_drv_t *drv) {
+    if (!spec || !vid || !pid || !drv) return false;
+    const char *eq = strchr(spec, '=');
+    const char *colon = strchr(spec, ':');
+    if (!eq || !colon || colon > eq) return false;
+
+    char *end1 = NULL, *end2 = NULL;
+    unsigned long v = strtoul(spec, &end1, 16);
+    unsigned long p = strtoul(colon + 1, &end2, 16);
+    if (end1 != colon || end2 != eq || v > 0xffff || p > 0xffff) return false;
+
+    iuh_ser_drv_t d = iuh_ser_parse_drv(eq + 1);
+    if (d == IUH_SER_DRV_NONE) return false;
+
+    *vid = (uint16_t)v;
+    *pid = (uint16_t)p;
+    *drv = d;
+    return true;
+}
+
+int iuh_ser_register_vidpid(uint16_t vid, uint16_t pid, iuh_ser_drv_t drv) {
+    if (drv == IUH_SER_DRV_NONE) return IUH_LIBUSB_ERROR_INVALID_PARAM;
+    for (size_t i = 0; i < g_custom_vidpid_count; i++) {
+        if (g_custom_vidpids[i].vid == vid && g_custom_vidpids[i].pid == pid) {
+            g_custom_vidpids[i].drv = drv;
+            return 0;
+        }
+    }
+    if (g_custom_vidpid_count >= IUH_MAX_CUSTOM_VIDPIDS) {
+        return IUH_LIBUSB_ERROR_NO_MEM;
+    }
+    g_custom_vidpids[g_custom_vidpid_count++] = (iuh_vidpid_entry_t){
+        .vid = vid, .pid = pid, .drv = drv
+    };
+    return 0;
+}
+
+void iuh_ser_clear_custom_vidpids(void) {
+    g_custom_vidpid_count = 0;
+    g_env_vidpids_loaded = true;
+}
+
+static void maybe_load_env_vidpids(void) {
+    if (g_env_vidpids_loaded) return;
+    g_env_vidpids_loaded = true;
+    const char *env = getenv("IUH_SERIAL_VIDPIDS");
+    if (!env || !env[0]) return;
+
+    char buf[512];
+    snprintf(buf, sizeof(buf), "%s", env);
+    char *save = NULL;
+    for (char *tok = strtok_r(buf, ",; ", &save); tok; tok = strtok_r(NULL, ",; ", &save)) {
+        uint16_t v = 0, p = 0;
+        iuh_ser_drv_t d = IUH_SER_DRV_NONE;
+        if (iuh_ser_parse_vidpid_rule(tok, &v, &p, &d)) {
+            iuh_ser_register_vidpid(v, p, d);
+        }
+    }
+}
+
+iuh_ser_drv_t iuh_ser_lookup_vidpid(uint16_t vid, uint16_t pid) {
+    maybe_load_env_vidpids();
+    for (size_t i = 0; i < g_custom_vidpid_count; i++) {
+        if (g_custom_vidpids[i].vid == vid && g_custom_vidpids[i].pid == pid) {
+            return g_custom_vidpids[i].drv;
+        }
+    }
     if (vid == 0x0403) {
         /* FTDI FT232R / FT2232 / FT4232 / FT232H / FT230X */
         if (pid == 0x6001 || pid == 0x6010 || pid == 0x6011 ||
@@ -150,7 +237,9 @@ size_t iuh_ser_detect_ports(const iuh_libusb_t *usb, libusb_device *dev,
 
     uint8_t bus = usb->get_bus_number(dev);
     uint8_t addr = usb->get_device_address(dev);
-    iuh_ser_drv_t vid_drv = detect_by_vidpid(desc->idVendor, desc->idProduct);
+    char port_path[32] = {0};
+    iuh_usb_format_port_path(usb, dev, port_path, sizeof(port_path));
+    iuh_ser_drv_t vid_drv = iuh_ser_lookup_vidpid(desc->idVendor, desc->idProduct);
     size_t found = 0;
 
     if (vid_drv != IUH_SER_DRV_NONE) {
@@ -175,6 +264,7 @@ size_t iuh_ser_detect_ports(const iuh_libusb_t *usb, libusb_device *dev,
                 pi->ep_in = ep_in;
                 pi->ep_out = ep_out;
                 pi->ep_in_maxpkt = maxpkt;
+                snprintf(pi->port_path, sizeof(pi->port_path), "%s", port_path);
                 found++;
             }
         }
@@ -215,6 +305,11 @@ size_t iuh_ser_detect_ports(const iuh_libusb_t *usb, libusb_device *dev,
                 }
             }
 
+            /* Single-interface CDC-ACM fallback: control + bulk endpoints on the same interface */
+            if (matched_data < 0 && find_bulk_eps(ctrl_alt, &ep_in, &ep_out, &maxpkt)) {
+                matched_data = ctrl_alt->bInterfaceNumber;
+            }
+
             if (matched_data >= 0) {
                 iuh_ser_port_info_t *pi = &out_ports[found];
                 memset(pi, 0, sizeof(*pi));
@@ -229,6 +324,32 @@ size_t iuh_ser_detect_ports(const iuh_libusb_t *usb, libusb_device *dev,
                 pi->ep_in = ep_in;
                 pi->ep_out = ep_out;
                 pi->ep_in_maxpkt = maxpkt;
+                snprintf(pi->port_path, sizeof(pi->port_path), "%s", port_path);
+                found++;
+            }
+        }
+
+        /* Fallback for custom CDC device class (0x02) with a single combined interface */
+        if (found == 0 && desc->bDeviceClass == 0x02 && cfg->bNumInterfaces == 1 &&
+            cfg->interface[0].num_altsetting > 0) {
+            const struct libusb_interface_descriptor *alt = &cfg->interface[0].altsetting[0];
+            uint8_t ep_in = 0, ep_out = 0;
+            uint16_t maxpkt = 64;
+            if (find_bulk_eps(alt, &ep_in, &ep_out, &maxpkt)) {
+                iuh_ser_port_info_t *pi = &out_ports[found];
+                memset(pi, 0, sizeof(*pi));
+                pi->bus = bus;
+                pi->addr = addr;
+                pi->vid = desc->idVendor;
+                pi->pid = desc->idProduct;
+                pi->driver = IUH_SER_DRV_CDC_ACM;
+                pi->port_index = 0;
+                pi->ctrl_iface = alt->bInterfaceNumber;
+                pi->data_iface = alt->bInterfaceNumber;
+                pi->ep_in = ep_in;
+                pi->ep_out = ep_out;
+                pi->ep_in_maxpkt = maxpkt;
+                snprintf(pi->port_path, sizeof(pi->port_path), "%s", port_path);
                 found++;
             }
         }
@@ -264,6 +385,7 @@ int iuh_ser_open_iface(iuh_serial_t *ser, const iuh_libusb_t *usb, libusb_device
     ser->pid = desc->idProduct;
     ser->bus = usb->get_bus_number(dev);
     ser->addr = usb->get_device_address(dev);
+    iuh_usb_format_port_path(usb, dev, ser->port_path, sizeof(ser->port_path));
     ser->ctrl_iface = -1;
     ser->data_iface = -1;
     ser->line_cfg.baud = 115200;
@@ -317,7 +439,10 @@ int iuh_ser_open_iface(iuh_serial_t *ser, const iuh_libusb_t *usb, libusb_device
 
     if (drv == IUH_SER_DRV_FTDI) {
         ser->ftdi_multichan = (ser->pid == 0x6010 || ser->pid == 0x6011);
-        ser->ftdi_hispeed   = (ser->pid == 0x6010 || ser->pid == 0x6011 || ser->pid == 0x6014);
+        /* Only FT2232H (0x0700), FT4232H (0x0800), FT232H (0x0900) support 12MHz hispeed;
+         * legacy FT2232D (PID 0x6010, bcdDevice 0x0500) uses 3MHz base clock. */
+        ser->ftdi_hispeed   = ((ser->pid == 0x6010 || ser->pid == 0x6011 || ser->pid == 0x6014) &&
+                               desc->bcdDevice >= 0x0700);
     }
 
     int rc = usb->open(dev, &ser->handle);
@@ -568,6 +693,48 @@ int iuh_ser_set_dtr_rts(iuh_serial_t *ser, bool dtr, bool rts) {
     return (rc >= 0) ? 0 : rc;
 }
 
+int iuh_ser_get_modem_status(iuh_serial_t *ser, iuh_modem_status_t *out) {
+    if (!ser || !ser->handle || !out) return IUH_LIBUSB_ERROR_INVALID_PARAM;
+    memset(out, 0, sizeof(*out));
+
+    if (ser->driver == IUH_SER_DRV_FTDI) {
+        uint8_t buf[2] = {0, 0};
+        uint16_t idx = (uint16_t)(ser->ctrl_iface + 1);
+        int rc = ser->usb->control_transfer(ser->handle, 0xC0, 0x05, 0, idx, buf, 2, 500);
+        if (rc < 2) return (rc < 0) ? rc : IUH_LIBUSB_ERROR_IO;
+        ser->ftdi_modem_status = buf[0];
+        out->cts = (buf[0] & 0x10U) != 0;
+        out->dsr = (buf[0] & 0x20U) != 0;
+        out->ri  = (buf[0] & 0x40U) != 0;
+        out->dcd = (buf[0] & 0x80U) != 0;
+        return 0;
+    }
+    if (ser->driver == IUH_SER_DRV_CP210X) {
+        uint8_t val = 0;
+        int rc = ser->usb->control_transfer(ser->handle, 0xC1, 0x08, 0,
+                                            (uint16_t)ser->ctrl_iface, &val, 1, 500);
+        if (rc < 1) return (rc < 0) ? rc : IUH_LIBUSB_ERROR_IO;
+        out->cts = (val & 0x10U) != 0;
+        out->dsr = (val & 0x20U) != 0;
+        out->ri  = (val & 0x40U) != 0;
+        out->dcd = (val & 0x80U) != 0;
+        return 0;
+    }
+    if (ser->driver == IUH_SER_DRV_CH34X) {
+        uint8_t buf[2] = {0, 0};
+        int rc = ser->usb->control_transfer(ser->handle, 0xC0, 0x95, 0x0706, 0, buf, 2, 500);
+        if (rc < 1) return (rc < 0) ? rc : IUH_LIBUSB_ERROR_IO;
+        /* CH34x status register bits are active-low */
+        uint8_t s = (uint8_t)(~buf[0]);
+        out->cts = (s & 0x01U) != 0;
+        out->dsr = (s & 0x02U) != 0;
+        out->ri  = (s & 0x04U) != 0;
+        out->dcd = (s & 0x08U) != 0;
+        return 0;
+    }
+    return IUH_LIBUSB_ERROR_NOT_SUPPORTED;
+}
+
 int iuh_ser_send_break(iuh_serial_t *ser, unsigned duration_ms) {
     if (!ser || !ser->handle) return IUH_LIBUSB_ERROR_INVALID_PARAM;
     if (duration_ms == 0) duration_ms = 250;
@@ -634,8 +801,11 @@ int iuh_ser_purge(iuh_serial_t *ser, bool rx, bool tx) {
     return (rc >= 0) ? 0 : rc;
 }
 
-int iuh_ser_pulse_reset(iuh_serial_t *ser, iuh_reset_preset_t preset) {
+int iuh_ser_pulse_reset_ms(iuh_serial_t *ser, iuh_reset_preset_t preset, unsigned pulse_ms) {
     if (!ser || !ser->handle) return IUH_LIBUSB_ERROR_INVALID_PARAM;
+    if (pulse_ms == 0) pulse_ms = 100;
+    if (pulse_ms > 5000) pulse_ms = 5000;
+
     bool prev_dtr = ser->dtr;
     bool prev_rts = ser->rts;
     int rc = 0;
@@ -644,62 +814,103 @@ int iuh_ser_pulse_reset(iuh_serial_t *ser, iuh_reset_preset_t preset) {
     case IUH_RESET_DTR:
     case IUH_RESET_ARDUINO:
         rc = iuh_ser_set_dtr_rts(ser, false, prev_rts);
-        usleep(100000);
+        usleep((useconds_t)pulse_ms * 1000U);
         if (rc == 0) rc = iuh_ser_set_dtr_rts(ser, true, prev_rts);
         break;
     case IUH_RESET_RTS:
         rc = iuh_ser_set_dtr_rts(ser, prev_dtr, true);
-        usleep(100000);
+        usleep((useconds_t)pulse_ms * 1000U);
         if (rc == 0) rc = iuh_ser_set_dtr_rts(ser, prev_dtr, false);
         break;
     case IUH_RESET_ESP32:
         /* Standard ESP32 auto-reset circuit: RTS=1 pulls EN low, DTR=0 keeps IO0 high */
         rc = iuh_ser_set_dtr_rts(ser, false, true);
-        usleep(100000);
+        usleep((useconds_t)pulse_ms * 1000U);
         if (rc == 0) rc = iuh_ser_set_dtr_rts(ser, false, false);
         break;
-    case IUH_RESET_ESP32_BOOT:
+    case IUH_RESET_ESP32_BOOT: {
         /* Classic esptool sequence: IO0 low (DTR=1,RTS=0), assert EN low (DTR=0,RTS=1), release EN while IO0 low */
+        unsigned hold_ms = pulse_ms / 2U;
+        if (hold_ms < 20) hold_ms = 20;
         rc = iuh_ser_set_dtr_rts(ser, false, true);
-        usleep(100000);
+        usleep((useconds_t)pulse_ms * 1000U);
         if (rc == 0) rc = iuh_ser_set_dtr_rts(ser, true, false);
-        usleep(50000);
+        usleep((useconds_t)hold_ms * 1000U);
         if (rc == 0) rc = iuh_ser_set_dtr_rts(ser, false, false);
         break;
+    }
     default:
         return IUH_LIBUSB_ERROR_INVALID_PARAM;
     }
     return rc;
 }
 
+int iuh_ser_pulse_reset(iuh_serial_t *ser, iuh_reset_preset_t preset) {
+    return iuh_ser_pulse_reset_ms(ser, preset, 100);
+}
+
 int iuh_ser_read(iuh_serial_t *ser, uint8_t *buf, size_t cap, unsigned timeout_ms) {
     if (!ser || !ser->handle || !buf || cap == 0) return IUH_LIBUSB_ERROR_INVALID_PARAM;
 
-    int xfer = 0;
-    int rc = ser->usb->bulk_transfer(ser->handle, ser->ep_in, buf, (int)cap, &xfer, timeout_ms);
-    if (rc == IUH_LIBUSB_ERROR_TIMEOUT) {
-        if (xfer <= 0) return 0;
-    } else if (rc != 0) {
-        return rc;
+    if (ser->driver != IUH_SER_DRV_FTDI) {
+        int xfer = 0;
+        int rc = ser->usb->bulk_transfer(ser->handle, ser->ep_in, buf, (int)cap, &xfer, timeout_ms);
+        if (rc == IUH_LIBUSB_ERROR_TIMEOUT) {
+            if (xfer <= 0) return 0;
+        } else if (rc != 0) {
+            return rc;
+        }
+        if (xfer > 0) ser->rx_bytes += (uint64_t)xfer;
+        return xfer;
     }
 
-    if (ser->driver == IUH_SER_DRV_FTDI && xfer > 0) {
-        /* Strip 2-byte FTDI status header at the start of every max_packet chunk */
-        size_t pkt = ser->ep_in_maxpkt ? ser->ep_in_maxpkt : 64;
+    /* FTDI emits a 2-byte status-only packet every latency timer (2ms).
+     * Loop until payload bytes arrive or the full timeout_ms budget expires. */
+    uint64_t deadline = (timeout_ms > 0) ? (monotonic_ms() + (uint64_t)timeout_ms) : 0;
+    size_t pkt = ser->ep_in_maxpkt ? ser->ep_in_maxpkt : 64;
+
+    for (;;) {
+        unsigned rem_ms = 0;
+        if (timeout_ms > 0) {
+            uint64_t now = monotonic_ms();
+            if (now >= deadline) return 0;
+            rem_ms = (unsigned)(deadline - now);
+        }
+
+        int xfer = 0;
+        int rc = ser->usb->bulk_transfer(ser->handle, ser->ep_in, buf, (int)cap, &xfer, rem_ms);
+        if (rc == IUH_LIBUSB_ERROR_TIMEOUT) {
+            if (xfer <= 0) return 0;
+        } else if (rc != 0) {
+            return rc;
+        }
+
         size_t dst = 0;
         for (size_t off = 0; off < (size_t)xfer; off += pkt) {
             size_t chunk = (size_t)xfer - off;
             if (chunk > pkt) chunk = pkt;
+            if (chunk >= 2) {
+                ser->ftdi_modem_status = buf[off];
+                uint8_t lsr = buf[off + 1];
+                if (lsr & 0x02U) ser->rx_err.overrun++;
+                if (lsr & 0x04U) ser->rx_err.parity++;
+                if (lsr & 0x08U) ser->rx_err.framing++;
+                if (lsr & 0x10U) ser->rx_err.brk++;
+            }
             if (chunk > 2) {
                 memmove(buf + dst, buf + off + 2, chunk - 2);
                 dst += chunk - 2;
             }
         }
-        ser->rx_bytes += dst;
-        return (int)dst;
+
+        if (dst > 0) {
+            ser->rx_bytes += dst;
+            return (int)dst;
+        }
+        if (rc == IUH_LIBUSB_ERROR_TIMEOUT || timeout_ms == 0) {
+            return 0;
+        }
     }
-    if (xfer > 0) ser->rx_bytes += (uint64_t)xfer;
-    return xfer;
 }
 
 int iuh_ser_write(iuh_serial_t *ser, const uint8_t *buf, size_t len, unsigned timeout_ms) {

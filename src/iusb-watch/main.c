@@ -23,6 +23,7 @@ typedef struct {
     uint16_t      vid;
     uint16_t      pid;
     iuh_ser_drv_t ser_drv;
+    char          port_path[32];
     char          label[192];
     char          serial[128];
 } dev_entry_t;
@@ -77,10 +78,11 @@ static void emit_role_event(bool json_mode, const char *ts, const iuh_status_t *
 static void emit_dev_event(bool json_mode, const char *ts, const char *ev,
                            const char *tag, const dev_entry_t *e) {
     if (json_mode) {
-        printf("{\"event\":\"%s\",\"ts\":%ld,\"bus\":%u,\"addr\":%u,"
-               "\"vid\":\"%04x\",\"pid\":\"%04x\",\"serial_driver\":\"%s\",\"product\":",
-               ev, (long)time(NULL), e->bus, e->addr, e->vid, e->pid,
-               iuh_ser_drv_name(e->ser_drv));
+        printf("{\"event\":\"%s\",\"ts\":%ld,\"bus\":%u,\"addr\":%u,\"port_path\":",
+               ev, (long)time(NULL), e->bus, e->addr);
+        print_json_escaped(e->port_path);
+        printf(",\"vid\":\"%04x\",\"pid\":\"%04x\",\"serial_driver\":\"%s\",\"product\":",
+               e->vid, e->pid, iuh_ser_drv_name(e->ser_drv));
         print_json_escaped(e->label);
         fputs(",\"serial\":", stdout);
         print_json_escaped(e->serial);
@@ -89,6 +91,7 @@ static void emit_dev_event(bool json_mode, const char *ts, const char *ev,
         printf("[%s] %s Bus %03u Device %03u: %04x:%04x%s%s",
                ts, tag, e->bus, e->addr, e->vid, e->pid,
                e->label[0] ? " " : "", e->label);
+        if (e->port_path[0]) printf(" (path=%s)", e->port_path);
         if (e->ser_drv != IUH_SER_DRV_NONE) {
             printf(" [serial:%s]", iuh_ser_drv_name(e->ser_drv));
         }
@@ -109,7 +112,8 @@ static void print_usage(FILE *fp) {
         "  --auto-host         Auto-swap to Host (DFP) when a peer connects as Device\n"
         "  --source            With --auto-host, also request Power Source\n"
         "  --filter <VID:PID>  Only report/trigger hooks for matching VID:PID\n"
-        "  --on-attach <cmd>   Run shell command on attach (sets IUH_VID/PID/BUS/ADDR/PRODUCT/SERIAL_DRV)\n"
+        "  --map <VID:PID=drv> Register custom VID:PID -> serial driver (repeatable)\n"
+        "  --on-attach <cmd>   Run shell command on attach (sets IUH_VID/PID/BUS/ADDR/PATH/PRODUCT/SERIAL_DRV)\n"
         "  --on-detach <cmd>   Run shell command on detach\n"
         "  --duration <sec>    Exit automatically after N seconds (0 = forever)\n"
         "  --quiet-init        Do not print already-attached devices on startup\n"
@@ -136,6 +140,7 @@ static size_t snapshot_devices(const iuh_libusb_t *usb, libusb_context *ctx,
         e->addr = usb->get_device_address(list[i]);
         e->vid  = desc.idVendor;
         e->pid  = desc.idProduct;
+        iuh_usb_format_port_path(usb, list[i], e->port_path, sizeof(e->port_path));
         e->ser_drv = iuh_ser_detect(usb, list[i], &desc, NULL, NULL, NULL, NULL, NULL);
 
         unsigned char mfg[64] = {0}, prod[96] = {0};
@@ -187,6 +192,7 @@ static void run_hook(const char *cmd, const dev_entry_t *e) {
     setenv("IUH_PID", pbuf, 1);
     setenv("IUH_BUS", bbuf, 1);
     setenv("IUH_ADDR", abuf, 1);
+    setenv("IUH_PATH", e->port_path, 1);
     setenv("IUH_PRODUCT", e->label, 1);
     setenv("IUH_SERIAL", e->serial, 1);
     setenv("IUH_SERIAL_DRV", iuh_ser_drv_name(e->ser_drv), 1);
@@ -234,6 +240,15 @@ int main(int argc, char **argv) {
                 return 2;
             }
             has_filter = true;
+        } else if (strcmp(argv[i], "--map") == 0 && i + 1 < argc) {
+            uint16_t mv = 0, mp = 0;
+            iuh_ser_drv_t md = IUH_SER_DRV_NONE;
+            const char *rule = argv[++i];
+            if (!iuh_ser_parse_vidpid_rule(rule, &mv, &mp, &md)) {
+                fprintf(stderr, "iusb-watch: invalid --map '%s' (expected VID:PID=driver)\n", rule);
+                return 2;
+            }
+            iuh_ser_register_vidpid(mv, mp, md);
         } else if (strcmp(argv[i], "--on-attach") == 0 && i + 1 < argc) {
             on_attach = argv[++i];
         } else if (strcmp(argv[i], "--on-detach") == 0 && i + 1 < argc) {

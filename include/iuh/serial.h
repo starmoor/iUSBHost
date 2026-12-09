@@ -43,6 +43,20 @@ typedef struct {
 } iuh_line_cfg_t;
 
 typedef struct {
+    uint64_t overrun;
+    uint64_t parity;
+    uint64_t framing;
+    uint64_t brk;
+} iuh_ser_rx_err_t;
+
+typedef struct {
+    bool cts;
+    bool dsr;
+    bool dcd;
+    bool ri;
+} iuh_modem_status_t;
+
+typedef struct {
     uint8_t       bus;
     uint8_t       addr;
     uint16_t      vid;
@@ -54,6 +68,7 @@ typedef struct {
     uint8_t       ep_in;
     uint8_t       ep_out;
     uint16_t      ep_in_maxpkt;
+    char          port_path[32]; /* USB topology path, e.g. "1-1.2" */
     char          product[128];
     char          serial[128];
 } iuh_ser_port_info_t;
@@ -77,8 +92,11 @@ typedef struct {
     bool                  ftdi_hispeed;
     bool                  ftdi_multichan;
     uint16_t              ftdi_lcr;
+    uint8_t               ftdi_modem_status;
     uint64_t              rx_bytes;
     uint64_t              tx_bytes;
+    iuh_ser_rx_err_t      rx_err;
+    char                  port_path[32];
     char                  product[128];
     char                  serial[128];
 } iuh_serial_t;
@@ -88,6 +106,13 @@ iuh_ser_drv_t      iuh_ser_parse_drv(const char *name);
 bool               iuh_ser_parse_format(const char *fmt, iuh_line_cfg_t *cfg);
 void               iuh_ser_format_str(const iuh_line_cfg_t *cfg, char out[4]);
 iuh_reset_preset_t iuh_ser_parse_reset_preset(const char *name);
+
+/* Custom VID/PID probe table (overrides built-in table; also auto-loads IUH_SERIAL_VIDPIDS env). */
+int                iuh_ser_register_vidpid(uint16_t vid, uint16_t pid, iuh_ser_drv_t drv);
+void               iuh_ser_clear_custom_vidpids(void);
+bool               iuh_ser_parse_vidpid_rule(const char *spec, uint16_t *vid, uint16_t *pid,
+                                             iuh_ser_drv_t *drv);
+iuh_ser_drv_t      iuh_ser_lookup_vidpid(uint16_t vid, uint16_t pid);
 
 /* Enumerate all serial ports exposed by a single USB device (supports multi-port chips). */
 size_t iuh_ser_detect_ports(const iuh_libusb_t *usb, libusb_device *dev,
@@ -111,9 +136,11 @@ void iuh_ser_close(iuh_serial_t *ser);
 
 int  iuh_ser_set_line(iuh_serial_t *ser, const iuh_line_cfg_t *cfg);
 int  iuh_ser_set_dtr_rts(iuh_serial_t *ser, bool dtr, bool rts);
+int  iuh_ser_get_modem_status(iuh_serial_t *ser, iuh_modem_status_t *out);
 int  iuh_ser_send_break(iuh_serial_t *ser, unsigned duration_ms);
 int  iuh_ser_purge(iuh_serial_t *ser, bool rx, bool tx);
 int  iuh_ser_pulse_reset(iuh_serial_t *ser, iuh_reset_preset_t preset);
+int  iuh_ser_pulse_reset_ms(iuh_serial_t *ser, iuh_reset_preset_t preset, unsigned pulse_ms);
 
 /* Returns >= 0 bytes read (0 on timeout), or < 0 on fatal error */
 int  iuh_ser_read(iuh_serial_t *ser, uint8_t *buf, size_t cap, unsigned timeout_ms);

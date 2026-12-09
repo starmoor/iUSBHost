@@ -23,13 +23,16 @@ typedef struct {
     int                 target_iface;
     bool                has_target;
     iuh_usb_target_t    target;
+    char                req_serial[128];
+    char                req_port_path[32];
     char                match_serial[128];
     uint16_t            match_vid;
     uint16_t            match_pid;
 
     iuh_line_cfg_t      desired_cfg;
-    bool                desired_dtr;
-    bool                desired_rts;
+    int                 desired_dtr; /* -1 = keep, 0 = low, 1 = high */
+    int                 desired_rts; /* -1 = keep, 0 = low, 1 = high */
+    unsigned            reset_pulse_ms;
 
     int                 out_fd;
     bool               *hex_mode;
