@@ -2,7 +2,7 @@
 
 > 定位：`iUSBHost` 专注做好 **L1（iOS 越狱 USB Host & USB 串口底座）**，保持纯 C、零重依赖、设备无关；L2–L4（AI-Native 远程硬件网关、移动端自主硬件 Agent、硬件调试专用 Generative UI）在独立上层仓库构建并消费本仓库的 CLI / `libiuh.a`。
 >
-> 原则：**严格区分“真机实测通过”与“已实现但未实板验证”**，未实测项一律明确标注。
+> 原则：**严格区分“真机实测通过”与“已实现但未实板验证”**，未实测项一律明确标注；吸收 Android/iOS 竞品的真实工程经验，但不重复造低价值旧轮子。
 
 ---
 
@@ -31,10 +31,10 @@
 以下功能均已按协议规范实现并完成 iOS 交叉编译（部分已通过宿主机单测），但**尚未连接实体 USB-转串口线或开发板在 iPhone 上实测**：
 
 - [ ] **芯片驱动实际 RX/TX 收发**
-  - [ ] CDC-ACM（ESP32-S3/C3 原生 USB、RP2040、STM32、Arduino 等）
+  - [ ] CDC-ACM（ESP32-S3/C3 原生 USB、RP2040、STM32、Arduino、WCH CH343/CH9102 等）
   - [ ] CH340 / CH341（含高波特率 `921600` / `1500000` / `2000000` 实际收发与 `send_break`）
-  - [ ] CP210x（CP2102/CP2104/CP2105/CP2108 收发、`send_break`、`purge`）
-  - [ ] FTDI（FT232R/FT232H/FT2232H 收发、2ms latency timer、`send_break`、`purge`）
+  - [ ] CP210x（CP2102/CP2102N/CP2104/CP2105/CP2108 收发、`send_break`、`purge`）
+  - [ ] FTDI（FT232R/FT232H/FT2232H/FT230X 收发、2ms latency timer、`send_break`、`purge`）
   - [ ] PL2303（当前仅保留基础 CDC 兼容控制逻辑；若后续实测遇到老款 HX / 新款 HXN 初始化问题再按需补齐）
 - [ ] **多口芯片选口**：FT2232H / CP2105 / 双口 CDC-ACM 的 `iusb-serial list` 多口枚举与 `--iface <N>` 选口
 - [ ] **板卡复位脉冲**：`--reset esp32` / `esp32-boot` / `arduino` / `dtr` / `rts` 实板触发复位与进下载模式
@@ -56,26 +56,52 @@
 
 ## 二、后续演进路线
 
-### Milestone 1：L1 实板闭环（`v0.3.x` — 最高优先级）
+### Milestone 1：竞品避坑补强与 L1 实板闭环（`v0.3.x` — 最高优先级）
 
-> 目标：消灭所有“已写未测”，让 `iUSBHost` 成为经过真机实板捶打的可靠 L1 底座。
+> 目标：把 Android 竞品（`usb-serial-for-android` / `Serial USB Terminal`）多年踩坑沉淀的高价值底层细节补进 `libiuh`，并消灭所有“已写未测”，让 `iUSBHost` 成为经过真机实板捶打的可靠 L1 底座。
 
-1. **实体开发板过线测试**：至少用手头 2–3 种主力芯片（优先 CDC-ACM / CH340 / CP2102 / FTDI）逐项勾完上方“未实测”清单。
-2. **按实测结果定点修坑**：修正真实硬件下的初始化时序、复位脉冲脉宽、`probe` 探测窗口与打分阈值等问题（不靠猜测提前堆补丁）。
-3. **补齐 rootless 越狱验证**：确认 `/var/jb` 下 `postinst` 签名、动态加载 `libusb-1.0.0.dylib` 与 `--ctl` 路径无坑。
+#### 1.1 吸收竞品高价值底层细节（待实现）
+
+- [ ] **FTDI `read()` 空状态包超时修复**：FTDI 芯片每 2ms 发送一次 2 字节纯状态包，剥离后负载为 0；`iuh_ser_read` 需按剩余 `timeout_ms` 循环等待直到收到有效字节或真正超时，避免空闲时高频空转与 `probe` 提前返回
+- [ ] **FTDI `bcdDevice` 区分高速芯片**：以 `bcdDevice >= 0x0700` 判断是否启用 12MHz 时钟，避免老款 `FT2232D`（同为 PID `0x6010`）被误开高速模式导致乱码
+- [ ] **FTDI 硬件链路错误统计**：解析每次 bulk IN 的 2 字节头中的 `Overrun / Parity / Framing / Break` 标志位，累计到 `iuh_serial_t` 并经 `--ctl status` 暴露，辅助 L2/Agent 判断波特率失配或丢包
+- [ ] **CDC-ACM 单接口回退**：兼容将控制与数据端点放在同一个 interface、无独立 `0x0a` 数据接口的定制 MCU 固件
+- [ ] **自定义 VID/PID 映射表（`ProbeTable`）**：在 `libiuh` 提供轻量自定义 `VID:PID -> driver` 注册能力（及可选配置文件），让 `iusb-serial list`、`iusb-watch --json` 与上层 L2 自动识别刷了私有 VID/PID 的工业适配器与定制板
+- [ ] **输入控制线读取（`CTS / DSR / DCD / RI`）**：为 FTDI / CP210x / CH34x 提供轻量调制解调器状态查询并暴露到 `--ctl status`，便于排查路由器 Console / 工业串口接线与对端上电状态
+
+#### 1.2 真机实板过线测试与修坑
+
+- [ ] **实体开发板过线测试**：至少覆盖 2–3 种主力芯片（优先 CDC-ACM / CH340 / CH343 / CP2102 / FTDI），逐项勾完上方“未实测”清单
+- [ ] **按实测结果定点修坑**：修正真实硬件下的初始化时序（含国产 CH340 克隆宽松初始化、CP2102N 初始化）、复位脉冲脉宽、`probe` 探测窗口与打分阈值
+- [ ] **补齐 rootless 越狱验证**：确认 `/var/jb` 下 `postinst` 签名、动态加载 `libusb-1.0.0.dylib` 与 `--ctl` 路径无坑
+
+---
 
 ### Milestone 2：L1 生产级稳健性与 SDK 冻结（`v0.4.0`）
 
 > 目标：在吞吐稳定性与 API 稳定度上全面超越移动端现有方案，随时供上层 L2 稳定依赖。
 
-1. **高速日志压测**：在 `921600` / `1500000` 波特率连续刷屏场景下实测是否丢字节；若实测出现瓶颈，再引入环形缓冲或异步 `libusb` 传输。
-2. **冻结 `libiuh.a` C ABI**：整理 `include/iuh/usbrole.h` 与 `include/iuh/serial.h` 的错误码与生命周期约定，补充最小 C/Python 调用示例，方便上层 L2 直接 FFI 或进程托管。
-3. **沉淀实测硬件兼容表**：记录实际测通的板卡/转接线/工业适配器型号（如 ESP32、STM32、RP2040、路由器 Console、USB-RS485）。
+- [ ] **高速日志压测与防丢包**：在 `921600` / `1500000` 波特率连续刷屏场景下实测是否丢字节；优先调优读缓冲与 RX 线程优先级，若实测仍存在芯片 FIFO 溢出，再引入异步多 URB 读队列（`libusb` 异步传输）
+- [ ] **冻结 `libiuh.a` C ABI**：明确 `include/iuh/usbrole.h` 与 `include/iuh/serial.h` 的错误码语义（严格区分设备拔出 / 读超时 / 芯片不支持）与生命周期约定，补充最小 C/Python 调用示例
+- [ ] **沉淀实测硬件兼容矩阵**：记录实际测通的板卡、转接线与工业适配器型号（ESP32 / STM32 / RP2040 / 路由器 Console / USB-RS485）及实测最高稳定波特率
+
+---
 
 ### Milestone 3：上层生态（独立仓库，消费 `iUSBHost` L1）
 
 > 不侵入 `iUSBHost` 仓库边界，以 `iUSBHost` 作为 iOS 端 L1 驱动层：
 
-- **L2 — 开源 AI-Native 远程硬件网关**：跨平台（iOS 走 `iUSBHost`，Android 走 `usb-serial-for-android`），向上暴露人类远程串口会话 + AI-Native 原语（MCP Server、`expect`、缓冲区快照、危操拦截）。
-- **L3 — 移动端自主多步硬件调试 Agent**：基于 L2 自动完成「探波特率 → 复位抓启动日志 → 故障定位 → 交互式排障」。
-- **L4 — 硬件调试专用 Generative UI**：面向现场双手接线/排障场景，以语音输入 + 动态候选项/高危操作确认卡片替代手机端手敲命令行。
+- **L2 — 开源 AI-Native 远程硬件网关**：跨平台（iOS 走 `iUSBHost`，Android 走 `usb-serial-for-android`），向上暴露人类远程串口会话（吸收 Get Console 远程会话思路）+ AI-Native 原语（MCP Server、`expect`、缓冲区快照、危操拦截），并结合 iOS `usbrole` 探索 USB-PD 断电硬重启能力
+- **L3 — 移动端自主多步硬件调试 Agent**：基于 L2 自动完成「探波特率 → 复位抓启动日志 → 故障定位 → 交互式排障」
+- **L4 — 硬件调试专用 Generative UI**：面向现场双手接线/排障场景，以语音输入 + 动态候选项/高危操作确认卡片替代手机端手敲命令行
+
+---
+
+## 三、明确不进 L1 的边界
+
+为避免仓库膨胀和重复造低价值轮子，以下能力**不纳入 `iUSBHost`**：
+
+- 传统 RFC 2217 Telnet Com Port Control 状态机（已有更轻量的 `--ctl` Unix Socket JSON 通道）
+- `minicom` / `Serial USB Terminal` 风格的花哨交互 UI（宏按钮面板、多标签、颜色/字体、自动应答脚本）
+- 特定设备协议栈（`adb`、`fastboot`、Modbus、OpenOCD、X/YModem 等）
+- 未经实板痛点验证的冷门旧芯片分支（如全套老款 PL2303 Type 0/1/HX 变体矩阵）
