@@ -87,9 +87,9 @@
 > 目标：在吞吐稳定性、多端协同与 API 稳定度上全面超越移动端现有方案，随时供上层 L2 稳定依赖。
 
 - [ ] **高速日志压测与防丢包**：在 `921600` / `1500000` 波特率连续刷屏场景下实测是否丢字节；优先调优读缓冲与 RX 线程优先级，若实测仍存在芯片 FIFO 溢出，再引入异步多 URB 读队列（`libusb` 异步传输）
-- [ ] **数据面多客户端共享（`--tcp` 多连接 / `--unix` 数据 Socket）**（`ser2net` / `tio`）：允许多个本地或远程客户端同时订阅同一个串口流（例如本地终端旁观 + L2 网关接入不互相抢占）
-- [ ] **软件 RS-485 半双工方向控制（按需）**（`tio` / `pyserial`）：面向廉价无自动流控 USB-RS485 适配器，提供发前/发后 RTS 切换与微秒延时，补齐工业 PLC/Modbus 场景
-- [ ] **冻结 `libiuh.a` C ABI**：明确 `include/iuh/usbrole.h` 与 `include/iuh/serial.h` 的错误码语义（严格区分设备拔出 / 读超时 / 芯片不支持）与生命周期约定，补充最小 C/Python 调用示例
+- [x] **数据面多客户端共享（`--tcp` 多连接 / `--unix` 数据 Socket）**（`ser2net` / `tio`）：独立 `hub` 分发模块支持最多 16 个并发 TCP/Unix 客户端，且可与 `--pty` 任意组合同时挂载，慢客户端非阻塞丢包不拖垮串口 RX（宿主机 socketpair 单测通过，未实板）
+- [x] **软件 RS-485 半双工方向控制**（`tio` / `pyserial`）：提供 `iuh_ser_set_rs485`、`--rs485` / `--rs485-invert` / `--rs485-delay <b:a>` 与 `--ctl set_rs485`，发前/发后自动切 RTS 并按波特率估算排空延时（宿主机 mock 单测通过，未实板）
+- [x] **冻结 `libiuh.a` C ABI**：明确 `include/iuh/serial.h`（`IUH_SERIAL_ABI_VERSION 1`）与 `include/iuh/usbrole.h` 错误码契约，新增 `iuh_ser_is_disconnect_err` 分类器，补充最小 C 示例（`examples/serial_echo.c`）与 Python 双通道示例（`examples/ctl_client.py`）（交叉编译与语法验证通过）
 - [ ] **沉淀实测硬件兼容矩阵**：记录实际测通的板卡、转接线与工业适配器型号（ESP32 / STM32 / RP2040 / 路由器 Console / USB-RS485）及实测最高稳定波特率
 
 ---

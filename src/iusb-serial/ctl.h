@@ -8,6 +8,7 @@
 #include <stdint.h>
 #include <stdio.h>
 
+#include "hub.h"
 #include "iuh/serial.h"
 
 typedef struct {
@@ -33,7 +34,9 @@ typedef struct {
     int                 desired_dtr; /* -1 = keep, 0 = low, 1 = high */
     int                 desired_rts; /* -1 = keep, 0 = low, 1 = high */
     unsigned            reset_pulse_ms;
+    iuh_rs485_cfg_t     desired_rs485;
 
+    iuh_hub_t          *hub;
     int                 out_fd;
     bool               *hex_mode;
     FILE               *log_fp;

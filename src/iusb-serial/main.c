@@ -51,9 +51,13 @@ static void print_usage(FILE *fp) {
         "  --pulse-ms <ms>       Reset pulse duration in ms (default: 100)\n"
         "  --auto-host           Auto-swap USB-C to Host (Sink) if currently Device\n"
         "  --reconnect           Keep PTY/TCP/terminal alive and auto-reconnect on USB reset\n"
-        "  --ctl <sock>          Unix socket for live JSON control (set_line/dtr/rts/break/reset/status)\n"
+        "  --ctl <sock>          Unix socket for live JSON control (set_line/dtr/rts/rs485/break/reset/status)\n"
         "  --pty [symlink]       Bridge USB serial to a virtual PTY (/dev/ttysXXX, syncs termios)\n"
-        "  --tcp [host:]port     Bridge USB serial to a TCP server socket\n"
+        "  --tcp [host:]port     Bridge USB serial to a multi-client TCP server (up to 16 peers)\n"
+        "  --unix <sock>         Bridge USB serial to a multi-client Unix data socket (combinable)\n"
+        "  --rs485               Enable software RS-485 half-duplex RTS direction control\n"
+        "  --rs485-invert        Invert RS-485 RTS polarity (RTS=0 on TX, RTS=1 on RX)\n"
+        "  --rs485-delay <b:a>   RS-485 pre/post TX RTS delays in microseconds (default: 0:1000)\n"
         "  --hex                 Display received data as hex dump (terminal mode)\n"
         "  --echo                Enable local echo (terminal mode)\n"
         "  --log <file>          Append raw RX bytes to file\n"
@@ -216,6 +220,9 @@ static bool session_try_open(iuh_session_t *sess, bool is_reconnect) {
                 bool eff_dtr = (sess->desired_dtr >= 0) ? (sess->desired_dtr != 0) : sess->ser.dtr;
                 bool eff_rts = (sess->desired_rts >= 0) ? (sess->desired_rts != 0) : sess->ser.rts;
                 iuh_ser_set_dtr_rts(&sess->ser, eff_dtr, eff_rts);
+            }
+            if (sess->desired_rs485.enabled) {
+                iuh_ser_set_rs485(&sess->ser, &sess->desired_rs485);
             }
             sess->connected = true;
             opened = true;
@@ -408,18 +415,22 @@ static void *rx_thread_fn(void *arg) {
             fflush(sess->log_fp);
         }
 
-        pthread_mutex_lock(&sess->fd_lock);
-        int fd = sess->out_fd;
-        if (fd >= 0) {
-            if (sess->hex_mode && *sess->hex_mode) {
-                iuh_hexdump(stdout, buf, (size_t)n);
-                fflush(stdout);
-            } else {
-                ssize_t w = write(fd, buf, (size_t)n);
-                (void)w;
+        if (sess->hub) {
+            iuh_hub_broadcast(sess->hub, buf, (size_t)n);
+        } else {
+            pthread_mutex_lock(&sess->fd_lock);
+            int fd = sess->out_fd;
+            if (fd >= 0) {
+                if (sess->hex_mode && *sess->hex_mode) {
+                    iuh_hexdump(stdout, buf, (size_t)n);
+                    fflush(stdout);
+                } else {
+                    ssize_t w = write(fd, buf, (size_t)n);
+                    (void)w;
+                }
             }
+            pthread_mutex_unlock(&sess->fd_lock);
         }
-        pthread_mutex_unlock(&sess->fd_lock);
     }
     return NULL;
 }
@@ -552,45 +563,86 @@ static int run_terminal(iuh_session_t *sess, bool *hex_mode, bool local_echo) {
     return 0;
 }
 
-static int run_pty_bridge(iuh_session_t *sess, const char *symlink_path) {
-    int master_fd = posix_openpt(O_RDWR | O_NOCTTY);
-    if (master_fd < 0 || grantpt(master_fd) != 0 || unlockpt(master_fd) != 0) {
-        perror("iusb-serial: failed to allocate PTY");
-        if (master_fd >= 0) close(master_fd);
-        return 1;
-    }
+static int run_multi_bridge(iuh_session_t *sess, bool pty_mode, const char *pty_link,
+                            const char *tcp_bind, const char *unix_path) {
+    iuh_hub_t hub;
+    iuh_hub_init(&hub);
 
-    const char *slave_name = ptsname(master_fd);
-    if (!slave_name) {
-        fprintf(stderr, "iusb-serial: ptsname failed\n");
-        close(master_fd);
-        return 1;
-    }
+    int master_fd = -1, slave_fd = -1;
+    int tcp_srv = -1, unix_srv = -1;
 
-    /* Keep a slave fd open to avoid EOF/POLLHUP churn between client reconnects and to monitor termios. */
-    int slave_fd = open(slave_name, O_RDWR | O_NOCTTY);
-    if (slave_fd >= 0) {
-        struct termios tio;
-        if (tcgetattr(slave_fd, &tio) == 0) {
-            cfmakeraw(&tio);
-            cfsetspeed(&tio, (speed_t)sess->desired_cfg.baud);
-            tcsetattr(slave_fd, TCSANOW, &tio);
+    if (pty_mode) {
+        master_fd = posix_openpt(O_RDWR | O_NOCTTY);
+        if (master_fd < 0 || grantpt(master_fd) != 0 || unlockpt(master_fd) != 0) {
+            perror("iusb-serial: failed to allocate PTY");
+            if (master_fd >= 0) close(master_fd);
+            iuh_hub_destroy(&hub);
+            return 1;
         }
+        const char *slave_name = ptsname(master_fd);
+        if (!slave_name) {
+            fprintf(stderr, "iusb-serial: ptsname failed\n");
+            close(master_fd);
+            iuh_hub_destroy(&hub);
+            return 1;
+        }
+        slave_fd = open(slave_name, O_RDWR | O_NOCTTY);
+        if (slave_fd >= 0) {
+            struct termios tio;
+            if (tcgetattr(slave_fd, &tio) == 0) {
+                cfmakeraw(&tio);
+                cfsetspeed(&tio, (speed_t)sess->desired_cfg.baud);
+                tcsetattr(slave_fd, TCSANOW, &tio);
+            }
+        }
+        if (pty_link && pty_link[0]) {
+            unlink(pty_link);
+            if (symlink(slave_name, pty_link) != 0) {
+                fprintf(stderr, "iusb-serial: symlink(%s -> %s) failed: %s\n",
+                        pty_link, slave_name, strerror(errno));
+            } else {
+                printf("PTY symlink: %s -> %s\n", pty_link, slave_name);
+            }
+        }
+        printf("PTY ready: %s\n", slave_name);
+        iuh_hub_add(&hub, master_fd, false, false, "pty");
     }
 
-    if (symlink_path && symlink_path[0]) {
-        unlink(symlink_path);
-        if (symlink(slave_name, symlink_path) != 0) {
-            fprintf(stderr, "iusb-serial: symlink(%s -> %s) failed: %s\n",
-                    symlink_path, slave_name, strerror(errno));
-        } else {
-            printf("PTY symlink: %s -> %s\n", symlink_path, slave_name);
+    if (tcp_bind) {
+        char bound[96] = {0};
+        tcp_srv = iuh_listen_tcp(tcp_bind, bound, sizeof(bound));
+        if (tcp_srv < 0) {
+            fprintf(stderr, "iusb-serial: failed to listen on TCP '%s': %s\n",
+                    tcp_bind, strerror(errno));
+            if (slave_fd >= 0) close(slave_fd);
+            if (master_fd >= 0) close(master_fd);
+            if (pty_link && pty_link[0]) unlink(pty_link);
+            iuh_hub_destroy(&hub);
+            return 1;
         }
+        printf("TCP serial hub listening on %s (multi-client, max %d)\n",
+               bound, IUH_HUB_MAX_CLIENTS);
     }
-    printf("PTY ready: %s (Ctrl-C to stop)\n", slave_name);
+
+    if (unix_path) {
+        unix_srv = iuh_listen_unix(unix_path);
+        if (unix_srv < 0) {
+            fprintf(stderr, "iusb-serial: failed to listen on Unix '%s': %s\n",
+                    unix_path, strerror(errno));
+            if (tcp_srv >= 0) close(tcp_srv);
+            if (slave_fd >= 0) close(slave_fd);
+            if (master_fd >= 0) close(master_fd);
+            if (pty_link && pty_link[0]) unlink(pty_link);
+            iuh_hub_destroy(&hub);
+            return 1;
+        }
+        printf("Unix data socket listening on %s (multi-client, max %d)\n",
+               unix_path, IUH_HUB_MAX_CLIENTS);
+    }
     fflush(stdout);
 
-    sess->out_fd = master_fd;
+    sess->hub = &hub;
+    sess->out_fd = -1;
     sess->hex_mode = NULL;
 
     pthread_t rx_tid;
@@ -601,126 +653,93 @@ static int run_pty_bridge(iuh_session_t *sess, const char *symlink_path) {
     int tick = 0;
 
     while (!g_stop) {
-        struct pollfd pfd = { .fd = master_fd, .events = POLLIN };
-        int prc = poll(&pfd, 1, 100);
-        if (++tick >= 2) {
+        struct pollfd pfds[3 + IUH_HUB_MAX_CLIENTS];
+        int pfd_types[3 + IUH_HUB_MAX_CLIENTS]; /* 0=pty, 1=tcp_srv, 2=unix_srv, 3=peer */
+        nfds_t nfds = 0;
+
+        if (master_fd >= 0) {
+            pfds[nfds] = (struct pollfd){ .fd = master_fd, .events = POLLIN };
+            pfd_types[nfds++] = 0;
+        }
+        if (tcp_srv >= 0) {
+            pfds[nfds] = (struct pollfd){ .fd = tcp_srv, .events = POLLIN };
+            pfd_types[nfds++] = 1;
+        }
+        if (unix_srv >= 0) {
+            pfds[nfds] = (struct pollfd){ .fd = unix_srv, .events = POLLIN };
+            pfd_types[nfds++] = 2;
+        }
+
+        int peers[IUH_HUB_MAX_CLIENTS];
+        size_t npeers = iuh_hub_snapshot_peers(&hub, peers, IUH_HUB_MAX_CLIENTS);
+        for (size_t i = 0; i < npeers; i++) {
+            pfds[nfds] = (struct pollfd){ .fd = peers[i], .events = POLLIN };
+            pfd_types[nfds++] = 3;
+        }
+
+        int prc = poll(pfds, nfds, 100);
+        if (pty_mode && ++tick >= 2) {
             tick = 0;
             sync_pty_termios(sess, slave_fd, &last_pty_cfg);
         }
         if (prc <= 0) continue;
-        ssize_t r = read(master_fd, buf, sizeof(buf));
-        if (r <= 0) {
-            if (r < 0 && errno == EINTR) continue;
-            usleep(20000);
-            continue;
-        }
-        if (session_write(sess, buf, (size_t)r) < 0) {
-            g_stop = 1;
-            break;
-        }
-    }
 
-    g_stop = 1;
-    pthread_join(rx_tid, NULL);
-    if (slave_fd >= 0) close(slave_fd);
-    close(master_fd);
-    if (symlink_path && symlink_path[0]) unlink(symlink_path);
-    return 0;
-}
+        for (nfds_t i = 0; i < nfds && !g_stop; i++) {
+            if (!(pfds[i].revents & (POLLIN | POLLHUP | POLLERR))) continue;
 
-static int run_tcp_bridge(iuh_session_t *sess, const char *bind_spec) {
-    char host[64] = "0.0.0.0";
-    int port = 0;
-    const char *colon = strrchr(bind_spec, ':');
-    if (colon) {
-        size_t hlen = (size_t)(colon - bind_spec);
-        if (hlen > 0 && hlen < sizeof(host)) {
-            memcpy(host, bind_spec, hlen);
-            host[hlen] = '\0';
-        }
-        port = atoi(colon + 1);
-    } else {
-        port = atoi(bind_spec);
-    }
-    if (port <= 0 || port > 65535) {
-        fprintf(stderr, "iusb-serial: invalid TCP port '%s'\n", bind_spec);
-        return 2;
-    }
-
-    int srv = socket(AF_INET, SOCK_STREAM, 0);
-    if (srv < 0) {
-        perror("socket");
-        return 1;
-    }
-    int yes = 1;
-    setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
-
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons((uint16_t)port);
-    if (inet_pton(AF_INET, host, &addr.sin_addr) != 1) {
-        fprintf(stderr, "iusb-serial: invalid bind address '%s'\n", host);
-        close(srv);
-        return 2;
-    }
-    if (bind(srv, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(srv, 1) != 0) {
-        perror("bind/listen");
-        close(srv);
-        return 1;
-    }
-
-    printf("TCP serial server listening on %s:%d (Ctrl-C to stop)\n", host, port);
-    fflush(stdout);
-
-    sess->out_fd = -1;
-    sess->hex_mode = NULL;
-
-    pthread_t rx_tid;
-    pthread_create(&rx_tid, NULL, rx_thread_fn, sess);
-
-    while (!g_stop) {
-        struct pollfd pfd = { .fd = srv, .events = POLLIN };
-        if (poll(&pfd, 1, 200) <= 0) continue;
-
-        struct sockaddr_in cli_addr;
-        socklen_t cli_len = sizeof(cli_addr);
-        int cli = accept(srv, (struct sockaddr *)&cli_addr, &cli_len);
-        if (cli < 0) continue;
-
-        char ip[INET_ADDRSTRLEN];
-        inet_ntop(AF_INET, &cli_addr.sin_addr, ip, sizeof(ip));
-        printf("Client connected: %s:%u\n", ip, ntohs(cli_addr.sin_port));
-        fflush(stdout);
-
-        pthread_mutex_lock(&sess->fd_lock);
-        sess->out_fd = cli;
-        pthread_mutex_unlock(&sess->fd_lock);
-
-        uint8_t buf[1024];
-        while (!g_stop) {
-            struct pollfd cpfd = { .fd = cli, .events = POLLIN };
-            int prc = poll(&cpfd, 1, 100);
-            if (prc <= 0) continue;
-            ssize_t r = read(cli, buf, sizeof(buf));
-            if (r <= 0) break;
-            if (session_write(sess, buf, (size_t)r) < 0) {
-                g_stop = 1;
-                break;
+            if (pfd_types[i] == 0) {
+                ssize_t r = read(master_fd, buf, sizeof(buf));
+                if (r > 0 && session_write(sess, buf, (size_t)r) < 0) {
+                    g_stop = 1;
+                }
+            } else if (pfd_types[i] == 1) {
+                struct sockaddr_in ca;
+                socklen_t cl = sizeof(ca);
+                int cli = accept(tcp_srv, (struct sockaddr *)&ca, &cl);
+                if (cli >= 0) {
+                    char ip[INET_ADDRSTRLEN], lbl[64];
+                    inet_ntop(AF_INET, &ca.sin_addr, ip, sizeof(ip));
+                    snprintf(lbl, sizeof(lbl), "tcp:%s:%u", ip, ntohs(ca.sin_port));
+                    if (iuh_hub_add(&hub, cli, true, true, lbl) == 0) {
+                        printf("Client connected: %s (total=%zu)\n", lbl, iuh_hub_count(&hub));
+                        fflush(stdout);
+                    } else {
+                        close(cli);
+                    }
+                }
+            } else if (pfd_types[i] == 2) {
+                int cli = accept(unix_srv, NULL, NULL);
+                if (cli >= 0) {
+                    if (iuh_hub_add(&hub, cli, true, true, "unix") == 0) {
+                        printf("Unix client connected (total=%zu)\n", iuh_hub_count(&hub));
+                        fflush(stdout);
+                    } else {
+                        close(cli);
+                    }
+                }
+            } else {
+                ssize_t r = read(pfds[i].fd, buf, sizeof(buf));
+                if (r > 0) {
+                    if (session_write(sess, buf, (size_t)r) < 0) g_stop = 1;
+                } else if (r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+                    iuh_hub_remove(&hub, pfds[i].fd);
+                    printf("Client disconnected (total=%zu)\n", iuh_hub_count(&hub));
+                    fflush(stdout);
+                }
             }
         }
-
-        pthread_mutex_lock(&sess->fd_lock);
-        sess->out_fd = -1;
-        pthread_mutex_unlock(&sess->fd_lock);
-        close(cli);
-        printf("Client disconnected: %s\n", ip);
-        fflush(stdout);
     }
 
     g_stop = 1;
     pthread_join(rx_tid, NULL);
-    close(srv);
+    sess->hub = NULL;
+    iuh_hub_destroy(&hub);
+    if (tcp_srv >= 0) close(tcp_srv);
+    if (unix_srv >= 0) close(unix_srv);
+    if (unix_path && unix_path[0]) unlink(unix_path);
+    if (slave_fd >= 0) close(slave_fd);
+    if (master_fd >= 0) close(master_fd);
+    if (pty_link && pty_link[0]) unlink(pty_link);
     return 0;
 }
 
@@ -732,6 +751,7 @@ int main(int argc, char **argv) {
     unsigned probe_window_ms = 350;
     bool pty_mode = false;
     bool tcp_mode = false;
+    bool unix_mode = false;
     bool hex_mode = false;
     bool local_echo = false;
     bool auto_host = false;
@@ -739,11 +759,13 @@ int main(int argc, char **argv) {
     int dtr = 1, rts = 1; /* -1 = keep */
     int target_iface = -1;
     unsigned reset_pulse_ms = 100;
+    iuh_rs485_cfg_t rs485_cfg = { .enabled = false, .rts_on_tx = true, .delay_before_us = 0, .delay_after_us = 1000 };
     iuh_reset_preset_t reset_preset = IUH_RESET_NONE;
     const char *req_serial = NULL;
     const char *req_port_path = NULL;
     const char *pty_link = NULL;
     const char *tcp_bind = NULL;
+    const char *unix_path = NULL;
     const char *ctl_sock = NULL;
     const char *log_path = NULL;
     const char *target_str = NULL;
@@ -823,6 +845,24 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "--tcp") == 0 && i + 1 < argc) {
             tcp_mode = true;
             tcp_bind = argv[++i];
+        } else if (strcmp(argv[i], "--unix") == 0 && i + 1 < argc) {
+            unix_mode = true;
+            unix_path = argv[++i];
+        } else if (strcmp(argv[i], "--rs485") == 0) {
+            rs485_cfg.enabled = true;
+        } else if (strcmp(argv[i], "--rs485-invert") == 0) {
+            rs485_cfg.enabled = true;
+            rs485_cfg.rts_on_tx = false;
+        } else if (strcmp(argv[i], "--rs485-delay") == 0 && i + 1 < argc) {
+            const char *spec = argv[++i];
+            const char *colon = strchr(spec, ':');
+            if (!colon) {
+                fprintf(stderr, "iusb-serial: invalid --rs485-delay '%s' (expected before_us:after_us)\n", spec);
+                return 2;
+            }
+            rs485_cfg.enabled = true;
+            rs485_cfg.delay_before_us = (unsigned)strtoul(spec, NULL, 10);
+            rs485_cfg.delay_after_us = (unsigned)strtoul(colon + 1, NULL, 10);
         } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
             print_usage(stdout);
             return 0;
@@ -879,6 +919,7 @@ int main(int argc, char **argv) {
     sess.desired_dtr = dtr;
     sess.desired_rts = rts;
     sess.reset_pulse_ms = reset_pulse_ms;
+    sess.desired_rs485 = rs485_cfg;
     if (req_serial) {
         snprintf(sess.req_serial, sizeof(sess.req_serial), "%s", req_serial);
     }
@@ -954,10 +995,8 @@ int main(int argc, char **argv) {
     }
 
     int ret = 0;
-    if (pty_mode) {
-        ret = run_pty_bridge(&sess, pty_link);
-    } else if (tcp_mode) {
-        ret = run_tcp_bridge(&sess, tcp_bind);
+    if (pty_mode || tcp_mode || unix_mode) {
+        ret = run_multi_bridge(&sess, pty_mode, pty_link, tcp_bind, unix_path);
     } else {
         ret = run_terminal(&sess, &hex_mode, local_echo);
     }

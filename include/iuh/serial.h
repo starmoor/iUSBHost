@@ -11,6 +11,18 @@
 extern "C" {
 #endif
 
+/*
+ * libiuh Serial C ABI (v1):
+ * - Pure C, zero ObjC runtime dependencies, thread-safe when caller serializes
+ *   operations on a single iuh_serial_t handle (e.g. via mutex).
+ * - Error code contract:
+ *     >= 0                          : success (iuh_ser_read() == 0 means timeout)
+ *     IUH_LIBUSB_ERROR_NOT_SUPPORTED: operation unsupported by this chip
+ *     IUH_LIBUSB_ERROR_INVALID_PARAM: invalid argument
+ *     Other < 0 (e.g. NO_DEVICE/IO) : transport failure; use iuh_ser_is_disconnect_err()
+ */
+#define IUH_SERIAL_ABI_VERSION 1
+
 typedef enum {
     IUH_SER_DRV_NONE = 0,
     IUH_SER_DRV_CDC_ACM,
@@ -57,6 +69,13 @@ typedef struct {
 } iuh_modem_status_t;
 
 typedef struct {
+    bool     enabled;
+    bool     rts_on_tx;       /* true: RTS=1 during TX, 0 during RX; false: inverted */
+    unsigned delay_before_us; /* settle delay after asserting RTS before TX */
+    unsigned delay_after_us;  /* extra delay after TX wire drain before releasing RTS */
+} iuh_rs485_cfg_t;
+
+typedef struct {
     uint8_t       bus;
     uint8_t       addr;
     uint16_t      vid;
@@ -96,6 +115,7 @@ typedef struct {
     uint64_t              rx_bytes;
     uint64_t              tx_bytes;
     iuh_ser_rx_err_t      rx_err;
+    iuh_rs485_cfg_t       rs485;
     char                  port_path[32];
     char                  product[128];
     char                  serial[128];
@@ -136,11 +156,15 @@ void iuh_ser_close(iuh_serial_t *ser);
 
 int  iuh_ser_set_line(iuh_serial_t *ser, const iuh_line_cfg_t *cfg);
 int  iuh_ser_set_dtr_rts(iuh_serial_t *ser, bool dtr, bool rts);
+int  iuh_ser_set_rs485(iuh_serial_t *ser, const iuh_rs485_cfg_t *cfg);
 int  iuh_ser_get_modem_status(iuh_serial_t *ser, iuh_modem_status_t *out);
 int  iuh_ser_send_break(iuh_serial_t *ser, unsigned duration_ms);
 int  iuh_ser_purge(iuh_serial_t *ser, bool rx, bool tx);
 int  iuh_ser_pulse_reset(iuh_serial_t *ser, iuh_reset_preset_t preset);
 int  iuh_ser_pulse_reset_ms(iuh_serial_t *ser, iuh_reset_preset_t preset, unsigned pulse_ms);
+
+/* Classify fatal disconnect/transport errors vs recoverable/unsupported errors. */
+bool iuh_ser_is_disconnect_err(int rc);
 
 /* Returns >= 0 bytes read (0 on timeout), or < 0 on fatal error */
 int  iuh_ser_read(iuh_serial_t *ser, uint8_t *buf, size_t cap, unsigned timeout_ms);

@@ -57,8 +57,8 @@ $(IUSB_XFER): src/iusb-xfer/main.c $(COMMON_HDRS) | $(BUILD)
 $(IUSB_WATCH): src/iusb-watch/main.c $(LIBIUH) $(COMMON_HDRS) | $(BUILD)
 	$(CC) $(CFLAGS) $< $(LIBIUH) $(LDFLAGS) -framework CoreFoundation -framework IOKit -o $@
 
-$(IUSB_SERIAL): src/iusb-serial/main.c src/iusb-serial/ctl.c src/iusb-serial/ctl.h $(LIBIUH) $(COMMON_HDRS) | $(BUILD)
-	$(CC) $(CFLAGS) src/iusb-serial/main.c src/iusb-serial/ctl.c $(LIBIUH) $(LDFLAGS) -framework CoreFoundation -framework IOKit -lpthread -o $@
+$(IUSB_SERIAL): src/iusb-serial/main.c src/iusb-serial/ctl.c src/iusb-serial/ctl.h src/iusb-serial/hub.c src/iusb-serial/hub.h $(LIBIUH) $(COMMON_HDRS) | $(BUILD)
+	$(CC) $(CFLAGS) src/iusb-serial/main.c src/iusb-serial/ctl.c src/iusb-serial/hub.c $(LIBIUH) $(LDFLAGS) -framework CoreFoundation -framework IOKit -lpthread -o $@
 
 clean:
 	rm -rf build dist
