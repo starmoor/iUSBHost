@@ -8,7 +8,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 TARGET="${1:-rootless}"
-VERSION="0.2.0"
+VERSION="0.3.0"
 PKG_ID="com.starmoor.iusbhost"
 
 # Note: Procursus roothide ships arm64 Mach-O binaries & dylibs (including libusb-1.0.0.dylib)
@@ -52,6 +52,7 @@ done
 
 cp "$ROOT_DIR/build/$BUILD_ARCH/libiuh.a"   "$STAGE${PREFIX}/usr/lib/libiuh.a"
 cp "$ROOT_DIR/include/iuh/usbrole.h"        "$STAGE${PREFIX}/usr/include/iuh/usbrole.h"
+cp "$ROOT_DIR/include/iuh/serial.h"         "$STAGE${PREFIX}/usr/include/iuh/serial.h"
 cp "$ROOT_DIR/include/iuh/jbpath.h"         "$STAGE${PREFIX}/usr/include/iuh/jbpath.h"
 cp "$ROOT_DIR/include/iuh/libusb_dyn.h"     "$STAGE${PREFIX}/usr/include/iuh/libusb_dyn.h"
 cp "$ROOT_DIR/entitlements/"*.plist         "$STAGE${PREFIX}/usr/share/iusbhost/entitlements/"
@@ -68,7 +69,7 @@ if command -v ldid >/dev/null 2>&1; then
     sign_bin "$ROOT_DIR/entitlements/iusb-grant.plist"   "$STAGE${PREFIX}/usr/bin/iusb-grant"
     sign_bin "$ROOT_DIR/entitlements/libusb.plist"       "$STAGE${PREFIX}/usr/bin/iusb-ls"
     sign_bin "$ROOT_DIR/entitlements/libusb.plist"       "$STAGE${PREFIX}/usr/bin/iusb-xfer"
-    sign_bin "$ROOT_DIR/entitlements/libusb.plist"       "$STAGE${PREFIX}/usr/bin/iusb-serial"
+    sign_bin "$ROOT_DIR/entitlements/usbhost-full.plist" "$STAGE${PREFIX}/usr/bin/iusb-serial"
     sign_bin "$ROOT_DIR/entitlements/usbhost-full.plist" "$STAGE${PREFIX}/usr/bin/iusb-reset"
     sign_bin "$ROOT_DIR/entitlements/usbhost-full.plist" "$STAGE${PREFIX}/usr/bin/iusb-watch"
 else
@@ -103,7 +104,7 @@ if [ -n "$LDID_BIN" ] && [ -x "$LDID_BIN" ]; then
     "$LDID_BIN" -Cadhoc -S"${ENT_DIR}/iusb-grant.plist"   "${PREFIX}/usr/bin/iusb-grant"  || true
     "$LDID_BIN" -Cadhoc -S"${ENT_DIR}/libusb.plist"       "${PREFIX}/usr/bin/iusb-ls"     || true
     "$LDID_BIN" -Cadhoc -S"${ENT_DIR}/libusb.plist"       "${PREFIX}/usr/bin/iusb-xfer"   || true
-    "$LDID_BIN" -Cadhoc -S"${ENT_DIR}/libusb.plist"       "${PREFIX}/usr/bin/iusb-serial" || true
+    "$LDID_BIN" -Cadhoc -S"${ENT_DIR}/usbhost-full.plist" "${PREFIX}/usr/bin/iusb-serial" || true
     "$LDID_BIN" -Cadhoc -S"${ENT_DIR}/usbhost-full.plist" "${PREFIX}/usr/bin/iusb-reset"  || true
     "$LDID_BIN" -Cadhoc -S"${ENT_DIR}/usbhost-full.plist" "${PREFIX}/usr/bin/iusb-watch"  || true
 fi

@@ -12,16 +12,19 @@
 extern char **environ;
 
 #include "iuh/libusb_dyn.h"
+#include "iuh/serial.h"
 #include "iuh/usbrole.h"
 
 #define MAX_DEVICES 128
 
 typedef struct {
-    uint8_t  bus;
-    uint8_t  addr;
-    uint16_t vid;
-    uint16_t pid;
-    char     label[192];
+    uint8_t       bus;
+    uint8_t       addr;
+    uint16_t      vid;
+    uint16_t      pid;
+    iuh_ser_drv_t ser_drv;
+    char          label[192];
+    char          serial[128];
 } dev_entry_t;
 
 static volatile sig_atomic_t g_stop = 0;
@@ -38,6 +41,62 @@ static void fmt_time(char *buf, size_t cap) {
     strftime(buf, cap, "%H:%M:%S", &tmv);
 }
 
+static void print_json_escaped(const char *s) {
+    putchar('"');
+    for (const unsigned char *p = (const unsigned char *)s; p && *p; p++) {
+        if (*p == '"' || *p == '\\') { putchar('\\'); putchar((int)*p); }
+        else if (*p == '\n')         { fputs("\\n", stdout); }
+        else if (*p == '\r')         { fputs("\\r", stdout); }
+        else if (*p >= 0x20)         { putchar((int)*p); }
+    }
+    putchar('"');
+}
+
+static void emit_role_event(bool json_mode, const char *ts, const iuh_status_t *st) {
+    if (json_mode) {
+        printf("{\"event\":\"role\",\"ts\":%ld,\"plug\":%s,\"cc\":\"%s\","
+               "\"data_role\":\"%s\",\"power_role\":\"%s\",\"raw\":\"0x%08x\"}\n",
+               (long)time(NULL),
+               st->plug_present ? "true" : "false",
+               st->plug_orientation ? "CC2" : "CC1",
+               st->data_role == IUH_DATA_ROLE_HOST ? "host" : "device",
+               st->power_role == IUH_POWER_ROLE_SOURCE ? "source" : "sink",
+               st->raw_status);
+    } else {
+        printf("[%s] [*] ROLE   Plug=%s(%s) Data=%s Power=%s (0x%08x)\n",
+               ts,
+               st->plug_present ? "connected" : "none",
+               st->plug_orientation ? "CC2" : "CC1",
+               st->data_role == IUH_DATA_ROLE_HOST ? "Host" : "Device",
+               st->power_role == IUH_POWER_ROLE_SOURCE ? "Source" : "Sink",
+               st->raw_status);
+    }
+    fflush(stdout);
+}
+
+static void emit_dev_event(bool json_mode, const char *ts, const char *ev,
+                           const char *tag, const dev_entry_t *e) {
+    if (json_mode) {
+        printf("{\"event\":\"%s\",\"ts\":%ld,\"bus\":%u,\"addr\":%u,"
+               "\"vid\":\"%04x\",\"pid\":\"%04x\",\"serial_driver\":\"%s\",\"product\":",
+               ev, (long)time(NULL), e->bus, e->addr, e->vid, e->pid,
+               iuh_ser_drv_name(e->ser_drv));
+        print_json_escaped(e->label);
+        fputs(",\"serial\":", stdout);
+        print_json_escaped(e->serial);
+        fputs("}\n", stdout);
+    } else {
+        printf("[%s] %s Bus %03u Device %03u: %04x:%04x%s%s",
+               ts, tag, e->bus, e->addr, e->vid, e->pid,
+               e->label[0] ? " " : "", e->label);
+        if (e->ser_drv != IUH_SER_DRV_NONE) {
+            printf(" [serial:%s]", iuh_ser_drv_name(e->ser_drv));
+        }
+        printf("\n");
+    }
+    fflush(stdout);
+}
+
 static void print_usage(FILE *fp) {
     fprintf(fp,
         "iusb-watch %s (iUSBHost) - Monitor USB hotplug events and USB-C PD role\n"
@@ -50,10 +109,11 @@ static void print_usage(FILE *fp) {
         "  --auto-host         Auto-swap to Host (DFP) when a peer connects as Device\n"
         "  --source            With --auto-host, also request Power Source\n"
         "  --filter <VID:PID>  Only report/trigger hooks for matching VID:PID\n"
-        "  --on-attach <cmd>   Run shell command on attach (sets IUH_VID/PID/BUS/ADDR/PRODUCT)\n"
+        "  --on-attach <cmd>   Run shell command on attach (sets IUH_VID/PID/BUS/ADDR/PRODUCT/SERIAL_DRV)\n"
         "  --on-detach <cmd>   Run shell command on detach\n"
         "  --duration <sec>    Exit automatically after N seconds (0 = forever)\n"
-        "  --quiet-init        Do not print already-attached devices on startup\n",
+        "  --quiet-init        Do not print already-attached devices on startup\n"
+        "  --json              Emit newline-delimited JSON (NDJSON) events\n",
         IUH_VERSION);
 }
 
@@ -76,6 +136,7 @@ static size_t snapshot_devices(const iuh_libusb_t *usb, libusb_context *ctx,
         e->addr = usb->get_device_address(list[i]);
         e->vid  = desc.idVendor;
         e->pid  = desc.idProduct;
+        e->ser_drv = iuh_ser_detect(usb, list[i], &desc, NULL, NULL, NULL, NULL, NULL);
 
         unsigned char mfg[64] = {0}, prod[96] = {0};
         libusb_device_handle *h = NULL;
@@ -84,6 +145,9 @@ static size_t snapshot_devices(const iuh_libusb_t *usb, libusb_context *ctx,
                 usb->get_string_descriptor_ascii(h, desc.iManufacturer, mfg, sizeof(mfg) - 1);
             if (desc.iProduct)
                 usb->get_string_descriptor_ascii(h, desc.iProduct, prod, sizeof(prod) - 1);
+            if (desc.iSerialNumber)
+                usb->get_string_descriptor_ascii(h, desc.iSerialNumber,
+                                                 (unsigned char *)e->serial, sizeof(e->serial) - 1);
             usb->close(h);
         }
 
@@ -124,6 +188,8 @@ static void run_hook(const char *cmd, const dev_entry_t *e) {
     setenv("IUH_BUS", bbuf, 1);
     setenv("IUH_ADDR", abuf, 1);
     setenv("IUH_PRODUCT", e->label, 1);
+    setenv("IUH_SERIAL", e->serial, 1);
+    setenv("IUH_SERIAL_DRV", iuh_ser_drv_name(e->ser_drv), 1);
     char sh_path[PATH_MAX];
     if (!iuh_resolve_jb_path("/bin/sh", X_OK, sh_path, sizeof(sh_path))) {
         snprintf(sh_path, sizeof(sh_path), "/bin/sh");
@@ -142,6 +208,7 @@ int main(int argc, char **argv) {
     bool auto_host = false;
     bool want_source = false;
     bool quiet_init = false;
+    bool json_mode = false;
     bool has_filter = false;
     iuh_usb_target_t filter;
     const char *on_attach = NULL;
@@ -159,6 +226,8 @@ int main(int argc, char **argv) {
             want_source = true;
         } else if (strcmp(argv[i], "--quiet-init") == 0) {
             quiet_init = true;
+        } else if (strcmp(argv[i], "--json") == 0) {
+            json_mode = true;
         } else if (strcmp(argv[i], "--filter") == 0 && i + 1 < argc) {
             if (!iuh_usb_parse_target(argv[++i], &filter)) {
                 fprintf(stderr, "iusb-watch: invalid filter '%s'\n", argv[i]);
@@ -214,24 +283,14 @@ int main(int argc, char **argv) {
 
     if (has_hpm && iuh_hpm_get_status(hpm, &prev_st) == IUH_OK) {
         has_prev_st = true;
-        printf("[%s] [*] ROLE   Plug=%s(%s) Data=%s Power=%s (0x%08x)\n",
-               ts,
-               prev_st.plug_present ? "connected" : "none",
-               prev_st.plug_orientation ? "CC2" : "CC1",
-               prev_st.data_role == IUH_DATA_ROLE_HOST ? "Host" : "Device",
-               prev_st.power_role == IUH_POWER_ROLE_SOURCE ? "Source" : "Sink",
-               prev_st.raw_status);
+        emit_role_event(json_mode, ts, &prev_st);
     }
 
     if (!quiet_init) {
         for (size_t i = 0; i < prev_n; i++) {
-            printf("[%s] [=] INIT   Bus %03u Device %03u: %04x:%04x%s%s\n",
-                   ts, prev_devs[i].bus, prev_devs[i].addr,
-                   prev_devs[i].vid, prev_devs[i].pid,
-                   prev_devs[i].label[0] ? " " : "", prev_devs[i].label);
+            emit_dev_event(json_mode, ts, "init", "[=] INIT  ", &prev_devs[i]);
         }
     }
-    fflush(stdout);
 
     time_t start_time = time(NULL);
     while (!g_stop) {
@@ -250,14 +309,7 @@ int main(int argc, char **argv) {
                     st.plug_present != prev_st.plug_present ||
                     st.data_role != prev_st.data_role ||
                     st.power_role != prev_st.power_role) {
-                    printf("[%s] [*] ROLE   Plug=%s(%s) Data=%s Power=%s (0x%08x)\n",
-                           ts,
-                           st.plug_present ? "connected" : "none",
-                           st.plug_orientation ? "CC2" : "CC1",
-                           st.data_role == IUH_DATA_ROLE_HOST ? "Host" : "Device",
-                           st.power_role == IUH_POWER_ROLE_SOURCE ? "Source" : "Sink",
-                           st.raw_status);
-                    fflush(stdout);
+                    emit_role_event(json_mode, ts, &st);
                     prev_st = st;
                     has_prev_st = true;
                 }
@@ -270,9 +322,16 @@ int main(int argc, char **argv) {
                         iuh_err_t err = iuh_set_roles(hpm, IUH_DATA_ROLE_HOST,
                                                       want_source ? IUH_POWER_ROLE_SOURCE : -1,
                                                       false, &d1);
-                        printf("[%s] [!] AUTO   swap -> Host%s: %s\n",
-                               ts, want_source ? "+Source" : "",
-                               err == IUH_OK ? "OK" : iuh_strerror(err));
+                        if (json_mode) {
+                            printf("{\"event\":\"auto_host\",\"ts\":%ld,\"ok\":%s,\"source\":%s,\"status\":\"%s\"}\n",
+                                   (long)now, err == IUH_OK ? "true" : "false",
+                                   want_source ? "true" : "false",
+                                   err == IUH_OK ? "OK" : iuh_strerror(err));
+                        } else {
+                            printf("[%s] [!] AUTO   swap -> Host%s: %s\n",
+                                   ts, want_source ? "+Source" : "",
+                                   err == IUH_OK ? "OK" : iuh_strerror(err));
+                        }
                         fflush(stdout);
                     }
                 }
@@ -283,21 +342,13 @@ int main(int argc, char **argv) {
 
         for (size_t i = 0; i < curr_n; i++) {
             if (!dev_in_list(&curr_devs[i], prev_devs, prev_n)) {
-                printf("[%s] [+] ATTACH Bus %03u Device %03u: %04x:%04x%s%s\n",
-                       ts, curr_devs[i].bus, curr_devs[i].addr,
-                       curr_devs[i].vid, curr_devs[i].pid,
-                       curr_devs[i].label[0] ? " " : "", curr_devs[i].label);
-                fflush(stdout);
+                emit_dev_event(json_mode, ts, "attach", "[+] ATTACH", &curr_devs[i]);
                 run_hook(on_attach, &curr_devs[i]);
             }
         }
         for (size_t i = 0; i < prev_n; i++) {
             if (!dev_in_list(&prev_devs[i], curr_devs, curr_n)) {
-                printf("[%s] [-] DETACH Bus %03u Device %03u: %04x:%04x%s%s\n",
-                       ts, prev_devs[i].bus, prev_devs[i].addr,
-                       prev_devs[i].vid, prev_devs[i].pid,
-                       prev_devs[i].label[0] ? " " : "", prev_devs[i].label);
-                fflush(stdout);
+                emit_dev_event(json_mode, ts, "detach", "[-] DETACH", &prev_devs[i]);
                 run_hook(on_detach, &prev_devs[i]);
             }
         }

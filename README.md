@@ -8,8 +8,8 @@
 
 ## 你能用它做什么
 
-- **`iusb-serial`**：用户态 USB 转串口终端与桥接工具（支持 CDC-ACM / FTDI / CP210x / CH340/341 / PL2303），解决 iOS 内核没有 `/dev/ttyUSB*` 驱动的问题；支持直连终端、`--pty` 映射虚拟串口给 `minicom`/`pyserial` 用，或 `--tcp` 把 iPhone 变成无线转串口服务器。
-- **`iusb-watch`**：实时监听 USB 设备插拔和 PD 角色变化，支持 `--auto-host` 插入设备时自动切 Host，以及 `--on-attach` / `--on-detach` 触发脚本。
+- **`iusb-serial`**（串口驱动已抽入纯 C 库 `libiuh.a`）：用户态 USB 转串口终端与桥接工具（支持 CDC-ACM / FTDI / CP210x / CH340/341 / PL2303 及多口芯片选口），支持直连、`--pty` 虚拟串口（自动同步 `termios` 波特率/帧格式）、`--tcp` 转发、`--reconnect` 断线无感重连、`--auto-host` 自动无反充切 Host、`probe` 自动波特率探测、`--reset` 板卡复位脉冲，以及 `--ctl <sock>` 实时 JSON 控制通道供上层网关动态调参。
+- **`iusb-watch`**：实时监听 USB 设备插拔和 PD 角色变化，支持 `--auto-host` 插入设备时自动切 Host、`--on-attach` / `--on-detach` 触发脚本，以及 `--json`（NDJSON 事件流，附带串口驱动识别）。
 - **`iusb-ls`**：iOS 版的 `lsusb`，支持 `-v` / `-vv`（查看速度、供电、接口与完整端点描述符）、`-d VID:PID` 过滤和 `--json` 输出。
 - **`iusb-reset`**：对卡死的 USB 外设发起软复位（`libusb_reset_device`），或 `--port` 切换一次 USB-C 端口角色重新枚举总线。
 - **`iusb-xfer`**：发送原始 USB Control / Bulk / Interrupt 传输并 hex dump，方便排查未知设备描述符或自定义协议。
@@ -49,8 +49,8 @@ Want to plug a USB cable straight into an iPhone to debug devices—an industria
 
 ## What You Can Do With It
 
-- **`iusb-serial`**: User-space USB-to-Serial terminal and bridge (CDC-ACM, FTDI, CP210x, CH340/341, PL2303) for iOS where no `/dev/ttyUSB*` kernel driver exists; supports interactive terminal, `--pty` virtual serial device for `minicom`/`pyserial`, and `--tcp` wireless serial server.
-- **`iusb-watch`**: Live USB hotplug and USB-C PD role monitor with `--auto-host` and `--on-attach` / `--on-detach` hooks.
+- **`iusb-serial`** (driver engine also exported in pure-C `libiuh.a`): User-space USB-to-Serial terminal and bridge (CDC-ACM, FTDI, CP210x, CH340/341, PL2303, plus multi-port interface selection); supports interactive terminal, `--pty` virtual serial with live `termios` sync, `--tcp` server, `--reconnect` across USB resets, `--auto-host` (Host + Sink), `probe` auto-baud detection, `--reset` board reset presets, and `--ctl <sock>` live JSON control channel for upper-layer gateways.
+- **`iusb-watch`**: Live USB hotplug and USB-C PD role monitor with `--auto-host`, `--on-attach` / `--on-detach` hooks, and `--json` NDJSON event stream (including serial driver detection).
 - **`iusb-ls`**: An `lsusb` for iOS with `-v` / `-vv` (speed, power, interfaces, full endpoint descriptors), `-d VID:PID` filtering, and `--json` output.
 - **`iusb-reset`**: Soft-reset a wedged USB device (`libusb_reset_device`) or cycle the USB-C host port (`--port`) to re-enumerate the bus.
 - **`iusb-xfer`**: Send raw USB Control / Bulk / Interrupt transfers with hex dump output for inspecting descriptors and custom protocols.
@@ -85,14 +85,20 @@ Want to plug a USB cable straight into an iPhone to debug devices—an industria
 iusb-ls -vv
 iusb-ls -d 0781:5588 --json
 
-# User-space USB-to-Serial (interactive / PTY bridge / TCP server)
-iusb-serial list
-iusb-serial -b 115200 -f 8N1
-iusb-serial -b 9600 -f 8E1 --pty /tmp/ttyUSB0
-iusb-serial -b 115200 --tcp 0.0.0.0:2000
+# User-space USB-to-Serial (list / probe / PTY / TCP / reconnect / live JSON control)
+iusb-serial list --json
+iusb-serial probe --auto-host
+iusb-serial -b 115200 -f 8N1 --auto-host --reconnect --reset esp32
+iusb-serial -b 9600 -f 8E1 --pty /tmp/ttyUSB0 --reconnect
+iusb-serial -b 115200 --tcp 127.0.0.1:2000 --ctl /tmp/iusb0.ctl --reconnect
 
-# Monitor hotplug events & auto-switch to Host when a peer connects
+# Live control via Unix socket (no disconnect / no restart)
+printf '{"cmd":"set_line","baud":921600}\n' | nc -U /tmp/iusb0.ctl
+printf '{"cmd":"reset","preset":"esp32"}\n'  | nc -U /tmp/iusb0.ctl
+
+# Monitor hotplug events & auto-switch to Host (human or NDJSON stream)
 iusb-watch --auto-host
+iusb-watch --auto-host --json
 
 # Soft-reset a USB device or cycle the USB-C port
 iusb-reset 0f39:0611
@@ -150,8 +156,8 @@ make
 ## 目录结构 / Repository Layout
 
 ```text
-include/iuh/      Public C headers (usbrole.h, jbpath.h, libusb_dyn.h)
-src/libiuh/       Pure-C AppleHPMLib wrapper (builds libiuh.a)
+include/iuh/      Public C headers (usbrole.h, serial.h, jbpath.h, libusb_dyn.h)
+src/libiuh/       Pure-C AppleHPMLib & USB-Serial driver engine (builds libiuh.a)
 src/usbrole/      USB-C PD host & charging role CLI
 src/iusb-grant/   Lossless entitlement merger & fresh-inode ldid re-signer
 src/iusb-ls/      lsusb descriptor & endpoint inspector (--json / -vv)

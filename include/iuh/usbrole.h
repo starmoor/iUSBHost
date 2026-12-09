@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-#define IUH_VERSION "0.2.0"
+#define IUH_VERSION "0.3.0"
 
 typedef struct iuh_hpm iuh_hpm_t;
 
