@@ -35,13 +35,13 @@
 
 ## 兼容环境
 
-- **硬件**：USB-C 接口的 iPhone / iPad（已在 iPhone 15 Pro 直连及接 USB-C 扩展坞 + U 盘 / 外接键盘 / Android 手机实机验证）。`usbrole` 和 `iusb-reset --port` 仅限 USB-C 设备；Lightning 机型配合 Apple 相机转换器（OTG）时可尝试其余工具（未实测）
+- **硬件**：USB-C 接口的 iPhone / iPad，已在 iPhone 15 Pro 上完成实机验证。`usbrole` 和 `iusb-reset --port` 仅限 USB-C 设备；Lightning 机型配合 Apple 相机转换器（OTG）时可尝试其余工具（未实测）
 - **系统与越狱**：iOS 17.2 roothide（Dopamine）实测通过；运行时路径解析同时兼容 rootless（`/var/jb`）与 rootful（未实测）
 - **运行时依赖**：Procursus `ldid`、`libusb-1.0-0`
 
 ## 快速上手
 
-参见文末 [命令与实机输出 / Usage & Live Output](#usage--live-output) 与 [构建与打包 / Build & Packaging](#build--packaging)。
+参见文末 [常用命令 / Usage](#常用命令--usage) 与 [构建与打包 / Build & Packaging](#构建与打包--build--packaging)。
 
 ---
 
@@ -80,18 +80,18 @@ Want to plug a USB cable straight into an iPhone to debug devices—an industria
 
 ## Compatibility
 
-- **Hardware**: USB-C iPhone / iPad (verified live on iPhone 15 Pro, direct C-to-C and via a USB-C PD hub with flash drive, HID keyboard, and Android phone). `usbrole` and `iusb-reset --port` require USB-C; Lightning devices using an Apple Camera Adapter (OTG) may use the remaining tools (untested)
+- **Hardware**: USB-C iPhone / iPad (verified on iPhone 15 Pro). `usbrole` and `iusb-reset --port` require USB-C; Lightning devices using an Apple Camera Adapter (OTG) may use the remaining tools (untested)
 - **Jailbreak**: Verified on iOS 17.2 roothide (Dopamine); runtime path resolution also supports rootless (`/var/jb`) and rootful (untested)
 - **Runtime dependencies**: Procursus `ldid`, `libusb-1.0-0`
 
 ---
 
-## 命令与实机输出 / Usage & Live Output
+## 常用命令 / Usage
 
 ```bash
 # List connected USB devices & full endpoint descriptors
 iusb-ls -vv
-iusb-ls -d 0781:5588 --json
+iusb-ls -d 1a86:7523 --json
 
 # User-space USB-to-Serial (list / probe / PTY / TCP / reconnect / live JSON control)
 iusb-serial list --json
@@ -109,11 +109,11 @@ iusb-watch --auto-host
 iusb-watch --auto-host --json
 
 # Soft-reset a USB device or cycle the USB-C port
-iusb-reset 0f39:0611
+iusb-reset 1a86:7523
 iusb-reset --port
 
 # Read raw 18-byte USB Device Descriptor via Control transfer
-iusb-xfer ctrl 0781:5588 0x80 0x06 0x0100 0x0000 18
+iusb-xfer ctrl 1a86:7523 0x80 0x06 0x0100 0x0000 18
 
 # Unlock any existing Procursus libusb binary (preserves existing entitlements)
 iusb-grant /path/to/your-libusb-tool
@@ -123,31 +123,6 @@ usbrole status
 usbrole host --sink
 usbrole charge in
 usbrole menu
-```
-
-实机输出示例（iPhone 15 Pro 接 USB-C PD 扩展坞 + U 盘 + 外接键盘）/ Live output through a USB-C PD hub with flash drive & keyboard:
-
-```text
-$ iusb-ls -vv
-Bus 000 Device 004: ID 0f39:0611 Heng Yu Technology Poker
-  USB 2.00  Speed=12M (Full)  Port=3  MaxPower=500mA  Class=00/00/00  Serial=(unavailable)
-  Interface 0: 03/01/01  EPs=1  HID-Keyboard
-    EP 0x81  IN   Interrupt    MaxPacket=8     Interval=10
-  Interface 1: 03/00/00  EPs=1  HID
-    EP 0x82  IN   Interrupt    MaxPacket=8     Interval=10
-Bus 000 Device 003: ID 0781:5588 SanDisk USB Extreme Pro
-  USB 2.10  Speed=480M (High)  Port=2  MaxPower=0mA  Class=00/00/00  Serial=12345778E249
-  Interface 0: 08/06/50  EPs=2  MassStorage
-    EP 0x81  IN   Bulk         MaxPacket=512   Interval=0
-    EP 0x02  OUT  Bulk         MaxPacket=512   Interval=0
-
-$ iusb-xfer ctrl 0781:5588 0x80 0x06 0x0100 0x0000 18
-Control IN: 18 byte(s)
-0000  12 01 10 02 00 00 00 40  81 07 88 55 00 01 02 03  |.......@...U....|
-0010  01 01                                             |..|
-
-$ iusb-reset 0f39:0611
-Reset OK: Bus 000 Device 004 (0f39:0611)
 ```
 
 ## 构建与打包 / Build & Packaging
