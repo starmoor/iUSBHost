@@ -8,13 +8,17 @@
 
 ## 你能用它做什么
 
-- **`iusb-serial`**（串口驱动已抽入纯 C 库 `libiuh.a`）：用户态 USB 转串口终端与桥接工具（支持 CDC-ACM / FTDI / CP210x / CH340/341 / PL2303 及多口芯片选口），支持直连、`--pty` 虚拟串口（自动同步 `termios` 波特率/帧格式）、`--tcp` 转发、`--reconnect` 断线无感重连、`--auto-host` 自动无反充切 Host、`probe` 自动波特率探测、`--reset` 板卡复位脉冲，以及 `--ctl <sock>` 实时 JSON 控制通道供上层网关动态调参。
-- **`iusb-watch`**：实时监听 USB 设备插拔和 PD 角色变化，支持 `--auto-host` 插入设备时自动切 Host、`--on-attach` / `--on-detach` 触发脚本，以及 `--json`（NDJSON 事件流，附带串口驱动识别）。
-- **`iusb-ls`**：iOS 版的 `lsusb`，支持 `-v` / `-vv`（查看速度、供电、接口与完整端点描述符）、`-d VID:PID` 过滤和 `--json` 输出。
-- **`iusb-reset`**：对卡死的 USB 外设发起软复位（`libusb_reset_device`），或 `--port` 切换一次 USB-C 端口角色重新枚举总线。
-- **`iusb-xfer`**：发送原始 USB Control / Bulk / Interrupt 传输并 hex dump，方便排查未知设备描述符或自定义协议。
-- **`iusb-grant`**：给现有的 `libusb` 命令行工具补齐 iOS 17+ 所需的 USB Host 权限并重签，解决 `libusb` 枚举不到设备的问题。
-- **`usbrole`**（附带 C 库 `libiuh.a`）：手动切换 USB-C 主从与供电方向（如 `usbrole host --sink` 或 `usbrole menu`），无需 `sudo`。
+- **接串口调硬件 — `iusb-serial`**
+  纯用户态驱动 CDC-ACM、FTDI、CP210x、CH340/341、PL2303 等常见 USB 转串口芯片及多口适配器，支持软件 RS-485 方向控制与自定义 VID/PID 映射。既可当终端直连，也能同时桥接到虚拟串口 PTY、TCP 和 Unix Socket 供多个客户端共享；内置自动波特率探测、板卡复位脉冲、断线无感重连和独立 JSON 控制通道，方便现场手调或接入上层远程网关。
+
+- **控制 USB-C 主从与热插拔 — `usbrole`、`iusb-watch`**
+  无需 `sudo` 手动切换 USB-C 数据主从和充电方向，支持切 Host 同时保持受电不反充。`iusb-watch` 可监听设备插拔和 PD 角色变化，自动切 Host、执行自定义脚本，或输出 NDJSON 事件流。
+
+- **排障与原始包调试 — `iusb-ls`、`iusb-reset`、`iusb-xfer`**
+  查看完整设备与端点描述符、对卡死外设做软复位或重置 USB-C 端口重新枚举，以及直接收发原始 Control / Bulk / Interrupt 传输排查未知协议。
+
+- **解锁现有工具与二次开发 — `iusb-grant`、`libiuh.a`**
+  为现有的 Procursus `libusb` 工具补齐 iOS 17+ 权限并无损重签，解决枚举返回 0 设备的问题。串口引擎与 USB-C 角色控制同时封装在纯 C 静态库 `libiuh.a` 中，供 C/C++/Rust 项目直接链接。
 
 ## 与 Procursus 原版 `libusb` 的关系
 
@@ -49,13 +53,17 @@ Want to plug a USB cable straight into an iPhone to debug devices—an industria
 
 ## What You Can Do With It
 
-- **`iusb-serial`** (driver engine also exported in pure-C `libiuh.a`): User-space USB-to-Serial terminal and bridge (CDC-ACM, FTDI, CP210x, CH340/341, PL2303, plus multi-port interface selection); supports interactive terminal, `--pty` virtual serial with live `termios` sync, `--tcp` server, `--reconnect` across USB resets, `--auto-host` (Host + Sink), `probe` auto-baud detection, `--reset` board reset presets, and `--ctl <sock>` live JSON control channel for upper-layer gateways.
-- **`iusb-watch`**: Live USB hotplug and USB-C PD role monitor with `--auto-host`, `--on-attach` / `--on-detach` hooks, and `--json` NDJSON event stream (including serial driver detection).
-- **`iusb-ls`**: An `lsusb` for iOS with `-v` / `-vv` (speed, power, interfaces, full endpoint descriptors), `-d VID:PID` filtering, and `--json` output.
-- **`iusb-reset`**: Soft-reset a wedged USB device (`libusb_reset_device`) or cycle the USB-C host port (`--port`) to re-enumerate the bus.
-- **`iusb-xfer`**: Send raw USB Control / Bulk / Interrupt transfers with hex dump output for inspecting descriptors and custom protocols.
-- **`iusb-grant`**: Adds the required iOS 17+ USB Host entitlements to existing `libusb` binaries and re-signs them, fixing the 0-device enumeration issue.
-- **`usbrole`** (with C library `libiuh.a`): Manually switches USB-C host and charging roles (e.g. `usbrole host --sink` or `usbrole menu`) without `sudo`.
+- **USB-to-Serial debugging — `iusb-serial`**
+  User-space drivers for CDC-ACM, FTDI, CP210x, CH340/341, and PL2303 chips, including multi-port adapters, software RS-485 direction control, and custom VID/PID mapping. Works as an interactive terminal or bridges simultaneously to a PTY, TCP port, and Unix socket for multiple clients, with auto-baud probing, board reset pulses, seamless reconnect, and a JSON control socket for upper-layer gateways.
+
+- **USB-C role control & hotplug automation — `usbrole`, `iusb-watch`**
+  Switch USB-C data and charging roles without `sudo`, including Host mode while staying Power Sink. `iusb-watch` monitors attach/detach and PD role changes, auto-switches to Host, runs hooks, or emits NDJSON events.
+
+- **Inspection, reset & raw transfers — `iusb-ls`, `iusb-reset`, `iusb-xfer`**
+  Inspect full device and endpoint descriptors, soft-reset wedged peripherals or cycle the USB-C port to re-enumerate the bus, and send raw Control / Bulk / Interrupt transfers with hex dump output.
+
+- **Unlock existing tools & embed in C — `iusb-grant`, `libiuh.a`**
+  Add required iOS 17+ USB Host entitlements to existing Procursus `libusb` binaries without losing their original entitlements. The serial driver engine and USB-C role control are also exported as the pure-C static library `libiuh.a`.
 
 ## Relationship With Stock Procursus `libusb`
 
